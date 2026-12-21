@@ -114,7 +114,7 @@ Plugin-owned C++ symbols have an `OmarchyFloating` prefix and the library is bui
 
 ## Layout
 
-The plugin source sits at the top level and builds with CMake. `tools/verify.py` is a nested-compositor verifier, with `pointer.c` and the wlr virtual pointer protocol it uses to drive real pointer input; it is not part of the build.
+The plugin source sits at the top level and builds with CMake. `app-menus/` keeps a build of this branch in use across package updates; see [its README](app-menus/README.md). `tools/verify.py` is a nested-compositor verifier, with `pointer.c` and the wlr virtual pointer protocol it uses to drive real pointer input; it is not part of the build.
 
 ## Building
 

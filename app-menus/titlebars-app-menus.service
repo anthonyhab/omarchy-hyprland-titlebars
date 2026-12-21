@@ -1,0 +1,14 @@
+[Unit]
+Description=Titlebars with app menus, built for the installed Hyprland
+After=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/omarchy-titlebars-app-menus/titlebars-app-menus ensure
+Nice=19
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=graphical-session.target

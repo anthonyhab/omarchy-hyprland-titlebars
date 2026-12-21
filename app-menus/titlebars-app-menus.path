@@ -1,0 +1,8 @@
+[Unit]
+Description=Rebuild the titlebars with app menus after a pacman transaction
+
+[Path]
+PathChanged=/var/lib/pacman/local
+
+[Install]
+WantedBy=default.target

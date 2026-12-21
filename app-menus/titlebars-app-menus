@@ -1,0 +1,424 @@
+#!/bin/bash
+
+# Keeps a build of the titlebars with app menus next to the packaged one, for
+# whichever Hyprland is installed. See README.md beside this script.
+
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: titlebars-app-menus <command>
+
+  install    Install from this git checkout, build, and turn on. Run it from the
+             repo again to update the source. Takes effect at the next login.
+  status     Show what is loaded, what the next login loads, and why. Exits 1
+             when the next login gets the packaged titlebars.
+  ensure     Build for the installed Hyprland if there is no build for it.
+             systemd runs this at login and after every pacman transaction.
+  off        Load the packaged titlebars from the next login on.
+  on         Undo off, and try again after a build that failed to start.
+  uninstall  Remove everything install added. Refuses while the build is loaded.
+USAGE
+}
+
+# Build with the system's tools and no flags of the shell that runs this.
+export PATH=/usr/bin
+unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
+
+# The TITLEBARS_ variables are for test.sh, which runs this on a fake system.
+root=$(realpath -m "$HOME/.local/share/omarchy-titlebars-app-menus")
+hyprland=${TITLEBARS_HYPRLAND:-/usr/bin/Hyprland}
+pacman_db=${TITLEBARS_PACMAN_DB:-/var/lib/pacman}
+config=$HOME/.config/hypr/hyprland.lua
+units=$HOME/.config/systemd/user
+command_link=$HOME/.local/bin/titlebars-app-menus
+hook='pcall(dofile, os.getenv("HOME") .. "/.local/share/omarchy-titlebars-app-menus/redirect.lua") -- titlebars with app menus'
+
+fail() {
+  echo "titlebars-app-menus: $*" >&2
+  exit 1
+}
+
+notify() {
+  local try
+  echo "$1: $2"
+  # At login this can be ahead of the shell that shows notifications.
+  for ((try = 0; try < 12; try++)); do
+    if ${TITLEBARS_NOTIFY:-notify-send} -a Titlebars -u critical "$1" "$2" 2>/dev/null; then
+      return
+    fi
+    sleep 5
+  done
+}
+
+# Something to act on, but not to hear about again at every login.
+notify_once() {
+  if [[ $(cat "$root/notified" 2>/dev/null) != "$2" ]]; then
+    notify "$1" "$2"
+    echo "$2" >"$root/notified"
+  fi
+}
+
+build_id() {
+  readelf -n "$1" 2>/dev/null | awk '/Build ID:/ && !id { id = $3 } END { print id }'
+}
+
+stock_version() {
+  pacman -Q omarchy-hyprland-titlebars 2>/dev/null | awk '{ sub(/-[^-]*$/, "", $2); print $2 }'
+}
+
+# What a build depends on. Omarchy rebuilds Hyprland with other patches under
+# the same version and commit, which Hyprland's own check can't tell apart, so
+# this goes by the binary.
+fingerprint() {
+  {
+    build_id "$hyprland"
+    cat "$root/revision"
+    pacman -Q hyprland aquamarine hyprutils hyprlang hyprcursor hyprgraphics sdbus-cpp 2>/dev/null || true
+  } | sha256sum | cut -c1-12
+}
+
+wait_for_pacman() {
+  while [[ -e $pacman_db/db.lck ]]; do
+    sleep 2
+  done
+}
+
+# The library, then everything it links to directly, by path.
+library_and_needs() {
+  local needed
+  needed=$(readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')
+  echo "$1"
+  ldd "$1" | awk -v needed="$needed" '
+    BEGIN { count = split(needed, list, " "); for (i = 1; i <= count; i++) want[list[i]] = 1 }
+    $2 == "=>" && ($1 in want) { print $3 }'
+}
+
+# Whether a finished build still has everything it links to.
+build_is_whole() {
+  local path
+  [[ -s $1 ]] || return 1
+  while IFS= read -r path; do
+    [[ -e $path ]] || return 1
+  done <"$1"
+}
+
+exported() {
+  nm -D --defined-only "$@" 2>/dev/null | awk 'NF >= 3 { sub(/@.*/, "", $3); print $3 }' | sort -u
+}
+
+# Everything that can be known about a library without loading it. Hyprland
+# binds symbols lazily, so a missing one would only show when it is first
+# called, as a crash.
+check_library() {
+  local library=$1 clashes missing libraries
+  if ! pacman -Qkk hyprland >/dev/null 2>&1; then
+    echo "The Hyprland headers are not the ones the hyprland package installed."
+    return 1
+  fi
+  if ldd "$library" | grep "not found"; then
+    echo "The build links to libraries that are not installed."
+    return 1
+  fi
+  # Two versions of one library in the compositor would not share their state.
+  clashes=$({ ldd "$hyprland"; ldd "$library"; } | awk '
+    $2 == "=>" {
+      stem = $1
+      sub(/\.so.*/, "", stem)
+      if (stem in seen && seen[stem] != $1)
+        print seen[stem], $1
+      seen[stem] = $1
+    }')
+  if [[ -n $clashes ]]; then
+    echo "Hyprland and the build link to different versions of: $clashes"
+    return 1
+  fi
+  mapfile -t libraries < <(ldd "$library" | awk '$2 == "=>" { print $3 }')
+  missing=$(comm -23 \
+    <(nm -D --undefined-only "$library" | awk '$1 == "U" { sub(/@.*/, "", $2); print $2 }' | sort -u) \
+    <(exported "$hyprland" "${libraries[@]}" /usr/lib/ld-linux-x86-64.so.2))
+  if [[ -n $missing ]]; then
+    echo "Hyprland does not have these symbols the build uses:"
+    c++filt <<<"$missing"
+    return 1
+  fi
+  if readelf -Ws "$library" | awk '$5 == "UNIQUE" { found = 1 } END { exit !found }'; then
+    echo "The build has UNIQUE symbols, so Hyprland could not unload it."
+    return 1
+  fi
+  if [[ $(exported "$library" | grep -cxE 'pluginInit|pluginAPIVersion') != 2 ]]; then
+    echo "The build is not a Hyprland plugin."
+    return 1
+  fi
+}
+
+compile_and_check() {
+  cmake -S "$root/source" -B "$1" -DCMAKE_BUILD_TYPE=Release &&
+    cmake --build "$1" --parallel "$(nproc)" &&
+    check_library "$1/titlebars.so"
+}
+
+# Leaves builds/<build id>/current naming a checked library, or no such file.
+# Runs as a condition, where bash ignores `set -e`, so each step says so itself.
+build_for() {
+  local id=$1 print=$2 slot=$root/builds/$1 work
+  if [[ $(sed -n 1p "$slot/current" 2>/dev/null) == "$slot/$print/titlebars.so" ]] && build_is_whole "$slot/current"; then
+    return 0
+  fi
+  echo "Building for Hyprland $id"
+  rm -f "$slot/current"
+  work=$(mktemp -d "$root/work.XXXXXX") || return 1
+  if ! compile_and_check "$work" >"$root/build.log" 2>&1; then
+    rm -rf "$work"
+    tail -n 20 "$root/build.log"
+    return 1
+  fi
+  # Renamed into place, never written over: the compositor can have the last
+  # one mapped.
+  mkdir -p "$slot/$print" &&
+    mv -f "$work/titlebars.so" "$slot/$print/titlebars.so" &&
+    library_and_needs "$slot/$print/titlebars.so" >"$slot/current.new" &&
+    mv -f "$slot/current.new" "$slot/current" || return 1
+  rm -rf "$work"
+  echo "Built $slot/$print/titlebars.so"
+}
+
+# The path unit doesn't see a transaction that starts during a build, so look
+# again after each one.
+build_for_installed() {
+  local print id built
+  while :; do
+    wait_for_pacman
+    print=$(fingerprint)
+    id=$(build_id "$hyprland")
+    [[ -n $id ]] || fail "$hyprland has no build id"
+    built=1
+    build_for "$id" "$print" || built=0
+    if [[ ! -e $pacman_db/db.lck && $(fingerprint) == "$print" ]]; then
+      break
+    fi
+  done
+  ((built))
+}
+
+compositor() {
+  if [[ -n ${TITLEBARS_COMPOSITOR+set} ]]; then
+    echo "$TITLEBARS_COMPOSITOR"
+  else
+    pgrep -o -x -u "$UID" Hyprland || true
+  fi
+}
+
+# The titlebars library a compositor has loaded, by the path it came from.
+loaded_library() {
+  sed -n 's/ (deleted)$//; s|^[^/]*\(/.*/titlebars\.so\)$|\1|p' "/proc/$1/maps" 2>/dev/null | sort -u | sed -n 1p
+}
+
+prune() {
+  local pid=$1 installed=$2 running="" slot
+  if [[ -n $pid ]]; then
+    running=$(build_id "/proc/$pid/exe")
+    # Unreadable means any of them could be in use.
+    [[ -n $running ]] || return 0
+  fi
+  for slot in "$root"/builds/*; do
+    if [[ ${slot##*/} != "$installed" && ${slot##*/} != "$running" ]]; then
+      rm -rf "$slot"
+    fi
+  done
+}
+
+# redirect.lua leaves a trial file when it asks the compositor to load a build.
+# Once the session has lasted with it, the build has passed.
+settle_trial() {
+  local pid=$1 tried="" library=""
+  [[ -e $root/trial ]] || return 0
+  { read -r tried && read -r library; } <"$root/trial" || true
+  if [[ -n $pid && $tried == "$pid" ]]; then
+    sleep "${TITLEBARS_TRIAL_SECONDS:-30}"
+    if [[ $(loaded_library "$pid") == "$library" ]]; then
+      rm -f "$root/trial"
+      return 0
+    fi
+  fi
+  notify "Titlebars: app menus are off" "The last build did not start or its session did not last, so the packaged titlebars load instead. 'titlebars-app-menus on' tries it again."
+}
+
+hook_present() {
+  grep -qs '^[[:space:]]*[^-[:space:]].*omarchy-titlebars-app-menus/redirect\.lua' "$config"
+}
+
+# Whether the compositor started after its build was ready and still has the
+# packaged titlebars.
+passed_over() {
+  local pid=$1 current started
+  [[ -n $pid && ! -e $root/trial ]] || return 1
+  current=$root/builds/$(build_id "/proc/$pid/exe")/current
+  [[ -e $current && $(loaded_library "$pid") != "$root"/* ]] || return 1
+  started=$(($(date +%s) - $(ps -o etimes= -p "$pid")))
+  (($(stat -c %Y "$current") < started && $(stat -c %Y "$config") < started))
+}
+
+ensure() {
+  local pid base packaged print
+  [[ -d $root/source ]] || fail "not installed; run install from the repo"
+  exec 9>"$root/lock"
+  flock 9
+
+  if ! build_for_installed; then
+    notify "Titlebars: app menus did not build" "The packaged titlebars load at the next login. Details: $root/build.log"
+    exit 1
+  fi
+  print=$(fingerprint)
+  [[ ! -e $root/disabled ]] || return 0
+
+  pid=$(compositor)
+  prune "$pid" "$(build_id "$hyprland")"
+  settle_trial "$pid"
+
+  base=$(<"$root/base")
+  packaged=$(stock_version)
+  if ! hook_present; then
+    notify_once "Titlebars: app menus are off" "$config no longer loads them. 'titlebars-app-menus status' shows the line to put back."
+  elif passed_over "$pid"; then
+    notify_once "Titlebars: app menus are off" "Hyprland has a build with app menus and did not load it. Omarchy may load its titlebars another way now."
+  elif [[ -n $packaged && $packaged != "$base" ]]; then
+    notify_once "Titlebars $packaged is out" "The build with app menus is still based on $base. Rebase it in the repo and run install again, or run 'titlebars-app-menus off'."
+  else
+    rm -f "$root/notified"
+  fi
+
+  if [[ $(fingerprint) != "$print" ]]; then
+    exec "$0" ensure
+  fi
+}
+
+# Why the next login gets the packaged titlebars; nothing when it doesn't.
+next_login_obstacle() {
+  if [[ ! -d $root/source ]]; then
+    echo "not installed"
+  elif ! hook_present; then
+    printf '%s\n' "$config needs this line, above Omarchy's defaults:" "  $hook"
+  elif [[ -e $root/disabled ]]; then
+    echo "turned off; 'titlebars-app-menus on' turns it on"
+  elif [[ -e $root/trial && $(sed -n 1p "$root/trial") != "$(compositor)" ]]; then
+    echo "the last build did not start or its session did not last; 'titlebars-app-menus on' tries it again"
+  elif ! build_is_whole "$root/builds/$(build_id "$hyprland")/current"; then
+    echo "no build for the installed Hyprland; see $root/build.log"
+  fi
+}
+
+status() {
+  local pid obstacle
+  pid=$(compositor)
+  if [[ -d $root/source ]]; then
+    echo "Source:     $(<"$root/revision"), based on $(<"$root/base"); packaged is $(stock_version)"
+    echo "Automatic:  login $(systemctl --user is-enabled titlebars-app-menus.service 2>/dev/null || true), pacman $(systemctl --user is-active titlebars-app-menus.path 2>/dev/null || true)"
+  fi
+  if [[ -n $pid ]]; then
+    case $(loaded_library "$pid") in
+      "") echo "Loaded:     no titlebars" ;;
+      "$root"/*) echo "Loaded:     app menus" ;;
+      *) echo "Loaded:     packaged" ;;
+    esac
+  fi
+  obstacle=$(next_login_obstacle)
+  if [[ -n $obstacle ]]; then
+    echo "Next login: packaged; $obstacle"
+    return 1
+  fi
+  echo "Next login: app menus"
+}
+
+# Replaces a file with stdin in one step, through a symlink if it is one:
+# Hyprland reloads its config on every write.
+replace_file() {
+  local target
+  target=$(realpath "$1")
+  cp -p "$target" "$target.titlebars-new"
+  cat >"$target.titlebars-new"
+  mv -f "$target.titlebars-new" "$target"
+}
+
+install_files() {
+  local here repo base file
+  here=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+  repo=$(git -C "$here" rev-parse --show-toplevel 2>/dev/null) || fail "run install from the git checkout"
+  [[ -f $config ]] || fail "$config does not exist"
+  base=$(git -C "$repo" describe --tags --abbrev=0 --match 'v*')
+  if [[ -n $(git -C "$repo" status --porcelain) ]]; then
+    echo "Leaving out uncommitted changes in $repo"
+  fi
+
+  mkdir -p "$units" "$(dirname "$command_link")"
+  rm -rf "$root/source.new"
+  mkdir "$root/source.new"
+  git -C "$repo" archive HEAD | tar -x -C "$root/source.new"
+  rm -rf "$root/source"
+  mv "$root/source.new" "$root/source"
+  git -C "$repo" rev-parse --short=12 HEAD >"$root/revision"
+  echo "${base#v}" >"$root/base"
+  for file in titlebars-app-menus redirect.lua; do
+    cp "$root/source/app-menus/$file" "$root/$file.new"
+    mv -f "$root/$file.new" "$root/$file"
+  done
+  cp "$root/source/app-menus/titlebars-app-menus".{service,path} "$units/"
+  ln -sfn "$root/titlebars-app-menus" "$command_link"
+}
+
+install() {
+  mkdir -p "$root"
+  exec 9>"$root/lock"
+  flock 9
+  install_files
+  build_for_installed || fail "the build failed, so nothing was turned on; see $root/build.log"
+  if ! hook_present; then
+    { echo "$hook"; cat "$config"; } | replace_file "$config"
+  fi
+  rm -f "$root/disabled" "$root/trial" "$root/notified"
+  # Or the units' first run waits for this one.
+  exec 9>&-
+  systemctl --user daemon-reload
+  systemctl --user enable titlebars-app-menus.service
+  systemctl --user enable --now titlebars-app-menus.path
+  status
+}
+
+uninstall() {
+  local pid
+  pid=$(compositor)
+  if [[ -n $pid && $(loaded_library "$pid") == "$root"/* ]]; then
+    fail "the build is loaded, and removing it would swap plugins in the running session. Run 'titlebars-app-menus off', log out and in, then uninstall."
+  fi
+  systemctl --user disable --now titlebars-app-menus.path titlebars-app-menus.service || true
+  rm -f "$units"/titlebars-app-menus.{service,path} "$command_link"
+  systemctl --user daemon-reload
+  if hook_present; then
+    grep -v 'omarchy-titlebars-app-menus/redirect\.lua' "$config" | replace_file "$config"
+  fi
+  rm -rf "$root"
+  echo "Removed. The packaged titlebars are untouched."
+}
+
+case ${1:-} in
+  install | ensure | status | uninstall)
+    "$1"
+    ;;
+  on)
+    [[ -d $root/source ]] || fail "not installed; run install from the repo"
+    rm -f "$root/disabled" "$root/trial"
+    status
+    ;;
+  off)
+    [[ -d $root/source ]] || fail "not installed; run install from the repo"
+    touch "$root/disabled"
+    echo "The packaged titlebars load at the next login."
+    ;;
+  -h | --help | help)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
