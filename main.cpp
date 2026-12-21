@@ -23,6 +23,7 @@
 #include "appName.hpp"
 #include "barDeco.hpp"
 #include "globals.hpp"
+#include "menus.hpp"
 #include <hyprland/src/pointer/cursor/CursorShapeOverrideController.hpp>
 
 extern "C" {
@@ -293,6 +294,15 @@ static PLUGIN_DESCRIPTION_INFO initializeOmarchyFloating(HANDLE handle) {
     onNewWindow(w);
   }
 
+  OmarchyFloatingMenus::start([](const std::string &tag) {
+    if (!g_pOmarchyFloatingGlobalState)
+      return;
+    for (auto &b : g_pOmarchyFloatingGlobalState->bars) {
+      if (const auto bar = b.lock(); bar && bar->menuTag() == tag)
+        bar->onMenusChanged();
+    }
+  });
+
   return {"hyprbars", "A plugin to add title bars to windows.", "Vaxry", "1.0"};
 }
 
@@ -300,6 +310,7 @@ static void exitOmarchyFloating() {
   if (!g_pOmarchyFloatingGlobalState)
     return;
 
+  OmarchyFloatingMenus::stop();
   g_pOmarchyFloatingGlobalState->listeners = {};
 
   if (g_pOmarchyFloatingGlobalState->topEdgeCursorOwner) {

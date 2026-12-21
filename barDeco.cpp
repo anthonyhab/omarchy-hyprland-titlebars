@@ -30,6 +30,7 @@
 #include <hyprland/src/pointer/cursor/CursorShapeOverrideController.hpp>
 #include "appName.hpp"
 #include "decorationMode.hpp"
+#include "menus.hpp"
 #include <hyprgraphics/image/Image.hpp>
 
 #include <algorithm>
@@ -102,12 +103,12 @@ void COmarchyFloatingHyprBar::onPositioningReply(const SDecorationPositioningRep
 
 std::string COmarchyFloatingHyprBar::getDisplayName() { return "Hyprbar"; }
 
-bool COmarchyFloatingHyprBar::inputIsValid() {
+bool COmarchyFloatingHyprBar::inputIsValid(bool grabbed) {
   const auto PWINDOW = m_pWindow.lock();
   if (m_hidden || !validMapped(PWINDOW) || !g_pOmarchyFloatingGlobalState->config.enabled->value())
     return false;
 
-  if (g_pSeatManager->m_seatGrab && (!PWINDOW->wlSurface() || !g_pSeatManager->m_seatGrab->accepts(PWINDOW->wlSurface()->resource())))
+  if (!grabbed && g_pSeatManager->m_seatGrab && (!PWINDOW->wlSurface() || !g_pSeatManager->m_seatGrab->accepts(PWINDOW->wlSurface()->resource())))
     return false;
 
   const auto MOUSE = g_pInputManager->getMouseCoordsInternal();
@@ -155,8 +156,35 @@ void COmarchyFloatingHyprBar::onMouseButton(Event::SCallbackInfo &info, IPointer
     return;
   }
 
-  if (!inputIsValid())
-    return;
+  if (!inputIsValid()) {
+    // An open menu (a popup's grab) refuses the bar, except its titles.
+    if (!g_pSeatManager->m_seatGrab || !inputIsValid(true))
+      return;
+    const int hit = menuAt(cursorRelativeToBar());
+    if (hit < 0)
+      return;
+    // Ours open: its title closes it, another's opens in its place (the
+    // app shows it in the same popup). Another popup: it goes, as for any
+    // press outside it, and the title opens.
+    if (m_iMenuOpen < 0 || m_menuLabels[hit].id == m_iMenuOpen) {
+      g_pSeatManager->setGrab(nullptr);
+      if (m_iMenuOpen >= 0) {
+        m_iMenuOpen = -1;
+        damageEntire();
+        info.cancelled = true;
+        m_bCancelledDown = true;
+        m_bDragPending = false;
+        return;
+      }
+    } else {
+      openMenu(hit);
+      info.cancelled = true;
+      m_bCancelledDown = true;
+      m_bDragPending = false;
+      return;
+    }
+  } else if (menuClosed())
+    m_iMenuOpen = -1; // closed since, by a choice or Escape
 
   handleDownEvent(info, std::nullopt);
 }
@@ -183,6 +211,7 @@ void COmarchyFloatingHyprBar::onMouseMove(Vector2D coords) {
   // Hovered buttons are highlighted, so redraw when the pointer moves between
   // them, also with hardware cursors.
   damageOnButtonHover();
+  damageOnMenuHover();
   updateTopEdgeCursor();
 
   if (!m_bDragPending || m_bTouchEv || !validMapped(m_pWindow) || m_touchId != 0)
@@ -268,6 +297,13 @@ void COmarchyFloatingHyprBar::handleDownEvent(Event::SCallbackInfo &info, std::o
 
   if (doButtonPress(BARPADDING, BARBUTTONPADDING, HEIGHT, COORDS, BUTTONSRIGHT))
     return;
+
+  // A menu title opens its menu, and neither drags nor double-clicks.
+  if (const int hit = menuAt(COORDS); hit >= 0) {
+    openMenu(hit);
+    m_bDragPending = false;
+    return;
+  }
 
   if (!ON_DOUBLE_CLICK.empty() &&
       std::chrono::duration_cast<std::chrono::milliseconds>(Time::steadyNow() - m_lastMouseDown).count() < 400 /* Arbitrary delay I found suitable */) {
@@ -942,6 +978,7 @@ void COmarchyFloatingHyprBar::renderPass(Render::CRenderContext &ctx, PHLMONITOR
     m_iconTexByScale.clear();
   }
   const auto ICONTEX = iconTexture(pMonitor->m_scale);
+  refreshMenus();
 
   if (ENABLETITLE) {
     // The app's name is steadier than a window title, which for a web app is often
@@ -973,7 +1010,10 @@ void COmarchyFloatingHyprBar::renderPass(Render::CRenderContext &ctx, PHLMONITOR
   }
 
   CBox textBox = {titleBarBox.x, titleBarBox.y, BARBUF.x, BARBUF.y};
-  const bool SHOWTITLE = ENABLETITLE && m_pTextTex;
+  const bool MENUS = !m_menuLabels.empty() && g_pOmarchyFloatingGlobalState->config.barTextAlign->value() == "left";
+  // A Mac app's first menu is named after it, and shown bold: that is the
+  // title then, as on a Mac, not a second copy of it.
+  const bool SHOWTITLE = ENABLETITLE && m_pTextTex && !(MENUS && m_menuLabels[0].label == m_szLastTitle);
   if (SHOWTITLE || ICONTEX) {
     const auto BARPADDING = g_pOmarchyFloatingGlobalState->config.barPadding->value();
     const auto BARBUTTONPADDING = g_pOmarchyFloatingGlobalState->config.barButtonPadding->value();
@@ -1009,6 +1049,26 @@ void COmarchyFloatingHyprBar::renderPass(Render::CRenderContext &ctx, PHLMONITOR
       CBox titleBox = {textBox.x + xOffset, textBox.y + yOffset, m_pTextTex->m_size.x, m_pTextTex->m_size.y};
       g_pHyprOpenGL->renderTexture(ctx, m_pTextTex, titleBox, {.a = a});
     }
+  }
+
+  // Menus follow the icon and title at the left, as on a Mac, and stop short
+  // of the buttons.
+  if (MENUS) {
+    const float SCALE = pMonitor->m_scale;
+    const float BARPADDING = g_pOmarchyFloatingGlobalState->config.barPadding->value();
+    const float BARBUTTONPADDING = g_pOmarchyFloatingGlobalState->config.barButtonPadding->value();
+    float buttonSizes = BARBUTTONPADDING;
+    for (auto &b : g_pOmarchyFloatingGlobalState->buttons)
+      buttonSizes += b.size + BARBUTTONPADDING;
+
+    float start = BARPADDING + (BUTTONSRIGHT ? 0 : buttonSizes);
+    // A menu title has padding of its own, so it needs less room after the
+    // icon than a plain title does.
+    if (SHOWTITLE)
+      start += (m_pTextTex->m_size.x + (ICONTEX ? std::round(iconSpace() * SCALE) : 0.F)) / SCALE + 8;
+    else if (ICONTEX)
+      start += iconSize();
+    renderMenus(ctx, textBox, SCALE, a, start, DECOBOX.w - BARPADDING - (BUTTONSRIGHT ? buttonSizes : 0));
   }
 
   renderBarButtons(ctx, &textBox, pMonitor->m_scale, a);
@@ -1164,5 +1224,147 @@ void COmarchyFloatingHyprBar::damageOnButtonHover() {
   if (hoverState != m_iButtonHoverState) {
     m_iButtonHoverState = hoverState;
     damageEntire();
+  }
+}
+
+void COmarchyFloatingHyprBar::damageOnMenuHover() {
+  if (menuClosed())
+    m_iMenuOpen = -1; // closed since, by a choice or Escape
+
+  // An open menu's popup grabs the pointer, and the titles still follow it:
+  // moving onto another title opens its menu, as across a Mac's menu bar.
+  const bool ENABLED = !m_hidden && g_pOmarchyFloatingGlobalState->config.enabled->value();
+  const bool VALID = ENABLED && !m_menuLabels.empty() && inputIsValid(m_iMenuOpen >= 0);
+  const int menu = VALID ? menuAt(cursorRelativeToBar()) : -1;
+  if (menu == m_iMenuHover)
+    return;
+
+  m_iMenuHover = menu;
+  damageEntire();
+  if (m_iMenuOpen >= 0 && menu >= 0 && m_menuLabels[menu].id != m_iMenuOpen)
+    openMenu(menu);
+}
+
+void COmarchyFloatingHyprBar::openMenu(int index) {
+  const auto PWINDOW = m_pWindow.lock();
+  const auto &label = m_menuLabels[index];
+  if (!PWINDOW || !label.enabled)
+    return;
+  // The app draws it just under the bar where the title starts, so the click
+  // says where that is from the window's top left.
+  const auto PWORKSPACE = PWINDOW->m_workspace;
+  const auto WORKSPACEOFFSET = PWORKSPACE && !(PWINDOW->m_state & Desktop::View::WINDOW_STATE_PINNED) ? PWORKSPACE->m_renderOffset->value() : Vector2D();
+  const auto content = PWINDOW->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) + WORKSPACEOFFSET;
+  const auto x = static_cast<int32_t>(std::round(assignedBoxGlobal().x + label.x - content.x));
+  OmarchyFloatingMenus::click(menuTag(), label.id, x, 0);
+  if (m_iMenuOpen < 0)
+    m_bMenuGrabbed = false; // a fresh menu, not one switched in its popup
+  m_iMenuOpen = label.id;
+  m_menuOpenedAt = Time::steadyNow();
+  damageEntire();
+}
+
+bool COmarchyFloatingHyprBar::menuClosed() {
+  if (m_iMenuOpen < 0)
+    return false;
+  // Its popup grabs the pointer once it shows, a moment after the click:
+  // until then (or 2 s, if it never does) the menu is still opening.
+  if (g_pSeatManager->m_seatGrab) {
+    m_bMenuGrabbed = true;
+    return false;
+  }
+  if (m_bMenuGrabbed)
+    return true;
+  return std::chrono::duration_cast<std::chrono::milliseconds>(Time::steadyNow() - m_menuOpenedAt).count() > 2000;
+}
+
+int COmarchyFloatingHyprBar::menuAt(const Vector2D &coords) {
+  const auto HEIGHT = g_pOmarchyFloatingGlobalState->config.barHeight->value();
+  if (coords.y < 0 || coords.y >= HEIGHT)
+    return -1;
+  for (size_t i = 0; i < m_menuLabels.size(); ++i) {
+    const auto &l = m_menuLabels[i];
+    if (l.w > 0 && coords.x >= l.x && coords.x < l.x + l.w)
+      return static_cast<int>(i);
+  }
+  return -1;
+}
+
+std::string COmarchyFloatingHyprBar::menuTag() {
+  const auto PWINDOW = m_pWindow.lock();
+  if (!PWINDOW)
+    return {};
+  return PWINDOW->backend().metadata().tag.value_or("");
+}
+
+void COmarchyFloatingHyprBar::onMenusChanged() {
+  m_bMenusDirty = true;
+  damageEntire();
+}
+
+void COmarchyFloatingHyprBar::refreshMenus() {
+  if (!m_bMenusDirty)
+    return;
+  m_bMenusDirty = false;
+  m_iMenuHover = -1;
+  m_menuLabels.clear();
+  for (const auto &item : OmarchyFloatingMenus::items(menuTag()))
+    m_menuLabels.push_back({.id = item.id, .label = item.label, .enabled = item.enabled});
+}
+
+// The window's top-level menu titles, from startX to at most endX (logical,
+// bar-relative), each a hover target in the title's font.
+void COmarchyFloatingHyprBar::renderMenus(Render::CRenderContext &ctx, const CBox &barBox, float scale, float a, float startX, float endX) {
+  if (m_menuLabels.empty())
+    return;
+
+  const auto SIZE = g_pOmarchyFloatingGlobalState->config.barTextSize->value();
+  const auto WEIGHT = g_pOmarchyFloatingGlobalState->config.barTextWeight->value();
+  const auto FONT = g_pOmarchyFloatingGlobalState->config.barTextFont->value();
+  const CHyprColor COLOR = m_bForcedTitleColor.value_or(configColor(g_pOmarchyFloatingGlobalState->config.textColor->value()));
+  constexpr float PAD = 8; // each side of a title, inside its hover box
+  // A hovered title lifts as a hovered button does: the buttons' height and
+  // rounding, in the title's color.
+  const auto &BUTTONS = g_pOmarchyFloatingGlobalState->buttons;
+  const float HOVERH = std::min<float>(BUTTONS.empty() ? barBox.h / scale - 10 : BUTTONS.front().size, barBox.h / scale);
+  const auto BUTTONROUNDING = g_pOmarchyFloatingGlobalState->config.buttonRounding->value();
+  const int maxRounding = static_cast<int>(std::round(HOVERH * scale / 2.0));
+  const int rounding = BUTTONROUNDING < 0 ? maxRounding : std::clamp(static_cast<int>(std::round(BUTTONROUNDING * scale)), 0, maxRounding);
+
+  const int key = static_cast<int>(std::round(scale * 100));
+  const bool redraw = m_bTitleColorChanged;
+  // Every title takes clicks only where this frame draws it: one past the
+  // last that fits keeps none from a wider frame before.
+  for (auto &l : m_menuLabels)
+    l.w = 0;
+  float x = startX;
+  for (size_t i = 0; i < m_menuLabels.size(); ++i) {
+    auto &l = m_menuLabels[i];
+    if (redraw)
+      l.tex.clear();
+    auto &tex = l.tex[key];
+    if (!tex || tex->m_texID == 0)
+      // The first is the app's own menu, bold as on the Mac.
+      tex = g_pHyprRenderer->renderText(l.label, COLOR, static_cast<int>(std::round(SIZE * scale)), false, FONT, 0, i == 0 ? 700 : WEIGHT.m_value);
+    if (!tex || tex->m_texID == 0)
+      continue;
+    const float w = tex->m_size.x / scale + 2 * PAD;
+    if (x + w > endX)
+      break; // the rest don't fit; they keep w = 0 and take no clicks
+    l.x = x;
+    l.w = w;
+
+    // The open menu's title stays lit while the pointer is in its menu.
+    const bool OPEN = l.id == m_iMenuOpen && g_pSeatManager->m_seatGrab;
+    if ((static_cast<int>(i) == m_iMenuHover || OPEN) && l.enabled) {
+      auto hover = COLOR;
+      hover.a = 0.18 * a;
+      CBox box = {barBox.x + x * scale, barBox.y + (barBox.h - HOVERH * scale) / 2.0, w * scale, HOVERH * scale};
+      g_pHyprOpenGL->renderRect(ctx, box.round(), hover, {.round = rounding});
+    }
+
+    CBox textBox = {barBox.x + (x + PAD) * scale, barBox.y + (barBox.h - tex->m_size.y) / 2.0, tex->m_size.x, tex->m_size.y};
+    g_pHyprOpenGL->renderTexture(ctx, tex, textBox.round(), {.a = a * (l.enabled ? 1.F : 0.45F)});
+    x += w;
   }
 }

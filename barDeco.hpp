@@ -50,6 +50,10 @@ public:
 
   void updateRules();
   void onConfigReloaded();
+  // Its window's menu items changed (menus.hpp).
+  void onMenusChanged();
+  // The window's xdg-toplevel tag, which its menu is registered under.
+  std::string menuTag();
 
   WP<COmarchyFloatingHyprBar> m_self;
 
@@ -94,8 +98,19 @@ private:
   void renderBarButtons(Render::CRenderContext &ctx, CBox *barBox, const float scale, const float a);
   void renderBarButtonsText(Render::CRenderContext &ctx, CBox *barBox, const float scale, const float a);
   void damageOnButtonHover();
+  void damageOnMenuHover();
+  // Takes up the window's menu items after they changed.
+  void refreshMenus();
+  void renderMenus(Render::CRenderContext &ctx, const CBox &barBox, float scale, float a, float startX, float endX);
+  // The menu item under COORDS (bar-relative, logical), or -1.
+  int menuAt(const Vector2D &coords);
+  // Asks the app to open the menu of m_menuLabels[index] under its title.
+  void openMenu(int index);
+  // Whether the menu m_iMenuOpen names has closed since (or never showed).
+  bool menuClosed();
 
-  bool inputIsValid();
+  // `grabbed`: as if no popup held the pointer.
+  bool inputIsValid(bool grabbed = false);
   void onMouseButton(Event::SCallbackInfo &info, IPointer::SButtonEvent e);
   void onTouchDown(Event::SCallbackInfo &info, ITouch::SDownEvent e);
   void onTouchUp(Event::SCallbackInfo &info, ITouch::SUpEvent e);
@@ -135,6 +150,23 @@ private:
 
   // for dynamic updates
   int m_iLastHeight = 0;
+
+  // The window's top-level menu items as last drawn: bar-relative logical x
+  // and width, for hits and hover.
+  struct SMenuLabel {
+    int32_t id = 0;
+    std::string label;
+    bool enabled = true;
+    float x = 0, w = 0;
+    std::map<int, SP<Render::ITexture>> tex; // by monitor scale x100
+  };
+  std::vector<SMenuLabel> m_menuLabels;
+  bool m_bMenusDirty = true;
+  int m_iMenuHover = -1;
+  // The id of the title whose menu the last press opened, or -1.
+  int m_iMenuOpen = -1;
+  bool m_bMenuGrabbed = false;
+  Time::steady_tp m_menuOpenedAt;
 
   size_t getVisibleButtonCount(Config::INTEGER barButtonPadding, Config::INTEGER barPadding, const Vector2D &bufferSize, const float scale);
 
