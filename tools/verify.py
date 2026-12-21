@@ -566,6 +566,30 @@ end
     assert remaining[0]['address'] == second_address, remaining
     print('PASS: delayed double-click and close target the clicked window after focus changes', flush=True)
 
+    # `hyprbars:no_buttons` keeps the bar and drops its buttons: a press where
+    # the close button would be closes nothing. rules() names it, so a config
+    # can apply it only where the build knows it. (eval prints only "ok";
+    # error() fails the call.)
+    ctl('eval', 'local r = table.concat(hl.plugin.hyprbars.rules(), ",") if not r:find("hyprbars:no_buttons", 1, true) then error(r) end')
+    ctl('eval', 'hl.window_rule({ name = "test-no-buttons", match = { class = "^omarchy-titlebars-no-buttons$" }, ["hyprbars:no_buttons"] = true })')
+    bare = spawn_client(['foot', '--app-id=omarchy-titlebars-no-buttons', '--title=No buttons', 'sleep', '90'])
+    windows = wait_for(lambda: clients() if len(clients()) == 2 else None, 'Window without buttons did not map')
+    bare_address = next(window['address'] for window in windows if window['address'] != second_address)
+    ctl('dispatch', f'hl.dsp.window.resize({{ x = 500, y = 350, window = "address:{bare_address}" }})')
+    ctl('dispatch', f'hl.dsp.window.move({{ x = 60, y = 320, window = "address:{bare_address}" }})')
+    time.sleep(.3)
+    capture('no-buttons')
+    bar = capture_ppm(60, 290, 500, 30)
+    assert bar[:3] == bytes((0x24, 0x28, 0x3b)), bar[:3]
+    assert not any(tuple(bar[i:i + 3]) == btn_bg for i in range(0, len(bar), 3)), 'a no_buttons titlebar drew its close button'
+    pointer(['move 540 305', 'wait 450', 'down', 'up'])
+    time.sleep(.9)
+    windows = {window['address']: window for window in clients()}
+    assert bare_address in windows and windows[bare_address]['at'][1] == 320, windows
+    stop_client(bare)
+    wait_for(lambda: len(clients()) == 1, 'Window without buttons did not unmap')
+    print('PASS: a no_buttons titlebar keeps its bar and has no buttons to press', flush=True)
+
     # A bar whose window loses focus before the release, as one minimized from
     # its own button does, must not keep the release armed: the next click in
     # the window would lose its release and the app would see the button held.

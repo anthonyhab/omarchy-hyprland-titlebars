@@ -7,7 +7,9 @@ window (tagged.c). The check reads the titles off clicks along the bar: each
 enabled top-level item must answer with its own Event at its own place, in
 order, a disabled one and separators must take no clicks, a LayoutUpdated must
 redraw the titles, an app that leaves must take its menu with it, and an app
-must get its menu back after the plugin is unloaded and loaded again.
+must get its menu back after the plugin is unloaded and loaded again. With the
+app's icon in place of the title, as Omarchy sets its bars, the menu must start
+after the icon.
 
 It re-runs itself under dbus-run-session, so the plugin never owns a name on
 the user's bus, and never sends plugin commands outside the nested compositor.
@@ -49,6 +51,10 @@ with tempfile.TemporaryDirectory(prefix='oht-menus-') as scratch:
   subprocess.run(['cc', str(source / 'tagged.c'), str(scratch / 'xdg-shell.c'), str(scratch / 'xdg-toplevel-tag-v1.c'), '-I', str(scratch), '-lwayland-client',
                   '-o', str(scratch / 'tagged')], check=True)
 
+  data = scratch / 'data'
+  (data / 'applications').mkdir(parents=True)
+  (scratch / 'icon.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#ff00ff"/></svg>')
+  (data / 'applications' / 'oht-menus.desktop').write_text(f'[Desktop Entry]\nType=Application\nName=Menus\nExec=true\nIcon={scratch / "icon.svg"}\n')
   config = scratch / 'hyprland.lua'
   config.write_text('''
 hl.monitor({ output = "", mode = "1280x800@60", position = "0x0", scale = 1 })
@@ -65,7 +71,8 @@ end
   parent_instances = json.loads(subprocess.check_output(['hyprctl', 'instances', '-j'], text=True))
   parent_signature = parent_instances[0]['instance'] if parent_instances else None
   parent_display = str(Path(os.environ['XDG_RUNTIME_DIR']) / parent_instances[0]['wl_socket'])
-  env = dict(os.environ, XDG_RUNTIME_DIR=str(scratch), AQ_BACKEND='wayland', WAYLAND_DISPLAY=parent_display, HYPRLAND_NO_SD_NOTIFY='1', HYPRLAND_NO_SD_VARS='1')
+  env = dict(os.environ, XDG_RUNTIME_DIR=str(scratch), AQ_BACKEND='wayland', WAYLAND_DISPLAY=parent_display, HYPRLAND_NO_SD_NOTIFY='1', HYPRLAND_NO_SD_VARS='1',
+             XDG_DATA_HOME=str(data))
   env.pop('HYPRLAND_INSTANCE_SIGNATURE', None)
   log = (args.artifacts / 'compositor.log').open('w')
   compositor = subprocess.Popen(['Hyprland', '--config', str(config)], env=env, stdout=log, stderr=log)
@@ -204,6 +211,16 @@ end
     ids = [e['id'] for e in runs(sweep())]
     assert ids == [1, 2, 3, 5], f'after reloads, clicked {ids}'
     print('PASS: unload/load keeps the compositor up and the menu comes back', flush=True)
+
+    ctl('eval', 'hl.config({ plugin = { hyprbars = { bar_title_enabled = false, bar_app_icon = true } } })')
+    time.sleep(.3)
+    capture('icon')
+    clicked = runs(sweep())
+    ids = [e['id'] for e in clicked]
+    # The icon is 18 wide in a 30 pixel bar, after 10 of padding, and the bar
+    # starts over the window's 2 pixel border.
+    assert ids == [1, 2, 3, 5] and clicked[0]['data'][0] >= 26, f'beside an icon, clicked {clicked}'
+    print(f"PASS: beside an icon the menu starts after it, at x {clicked[0]['data'][0]}", flush=True)
   except AssertionError:
     for t in trace:
       print('trace', t, flush=True)

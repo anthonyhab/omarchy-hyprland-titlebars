@@ -37,6 +37,24 @@ hl.window_rule({ match = { class = "google-chrome" }, ["hyprbars:no_bar"] = "csd
 
 A window that asks the compositor for server-side decorations through xdg-decoration then gets a titlebar, and one that asks for client-side ones, or does not ask, gets none. A Chromium browser asks according to its "Use system title bar and borders" setting, so the titlebar follows that setting, live, and never doubles the browser's own frame.
 
+## Titlebars without buttons
+
+The `hyprbars:no_buttons` window rule keeps a window's titlebar, title and menus and leaves out its buttons, for a window that draws its own, such as a streamed Mac window with its traffic lights. Hyprland reports a rule effect it doesn't know as a config error, even under `pcall`, so `hl.plugin.hyprbars.rules()` lists the effects the loaded build registers:
+
+```lua
+if hl.plugin.hyprbars.rules then
+  for _, rule in ipairs(hl.plugin.hyprbars.rules()) do
+    if rule == "hyprbars:no_buttons" then
+      hl.window_rule({ match = { class = "^gangway-.*$" }, ["hyprbars:no_buttons"] = true })
+    end
+  end
+end
+```
+
+## App menus
+
+A window that has no menu bar of its own can put one in its titlebar, after the icon and title. The app serves its menu over `com.canonical.dbusmenu`, tags its window with `xdg_toplevel_tag_v1`, and registers the pair on the session bus with `org.omarchy.Titlebars`. The bar draws the top-level items and hands a click back as an `Event` whose data is where the item is, so the app opens its own popup there. `menus.hpp` has the protocol and `tools/fakemenu.py` a small app that speaks it. With no app registered, nothing is drawn and nothing changes.
+
 ## Titles
 
 A titlebar shows the name of the app the window belongs to, when a desktop entry claims the window's class through `StartupWMClass` or its file name, and the window's own title otherwise. A web app titles its window with its page or just its domain, so this is what keeps `web.whatsapp.com` reading WhatsApp. A web app's window is named after the address it opened at, and its entry names only the window the app starts at, so a window opened further into the app, such as `chrome-app.hey.com__messages_new-Default` from an email link, goes to the entry whose `StartupWMClass` is on the same host (`chrome-app.hey.com__-Default`) when none names it outright. Entries are read from `$XDG_DATA_HOME/applications` and then `$XDG_DATA_DIRS`, so a user's own entry wins, and an entry added while Hyprland runs is picked up within a couple of seconds.
@@ -116,5 +134,9 @@ python3 tools/verify.py build/titlebars.so
 ```
 
 The verifier needs a running Hyprland session with exactly one Hyprland instance, plus `foot`, `grim`, `wayland-scanner`, `wayland-protocols`, `pkg-config`, and a C compiler. It starts a disposable nested Hyprland with its own runtime directory and never loads the candidate library into the parent compositor. It checks repeated load/reload/unload, interleaved with the Windows XP fork when `/usr/lib/omarchy-windows-xp/hyprbars.so` is installed, and that a loaded plugin the config no longer configures reserves no titlebar space. It then exercises real pointer titlebar dragging to the screen edges without snapping or losing the titlebar off the top, double-click maximize, and restoring a maximized window by dragging its titlebar. A two-window regression check deliberately delays button and double-click commands and changes focus before they run, to verify that actions keep the clicked window as their target. A final check confirms that `workspace_tag`-scoped titlebars release their space immediately when a window is tiled or untagged.
+
+`tools/menus.py build/titlebars.so` checks the app menus the same way, against a fake app on a private session bus.
+
+Both open the nested compositor as a window on the session that runs them. Run them in a guest to keep them off a desktop in use.
 
 Screenshots and logs go to `/tmp/omarchy-hyprland-titlebars-verification` by default; pass `--artifacts DIR` to change it.

@@ -35,6 +35,7 @@ struct SOmarchyFloatingGlobalState {
   bool buttonsTouched = false;
   std::vector<WP<COmarchyFloatingHyprBar>> bars;
   uint32_t nobarRuleIdx = 0;
+  uint32_t nobuttonsRuleIdx = 0;
   uint32_t barColorRuleIdx = 0;
   uint32_t titleColorRuleIdx = 0;
   // The bar whose top-edge resize cursor is showing. The cursor override is

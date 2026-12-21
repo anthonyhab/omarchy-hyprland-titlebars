@@ -75,6 +75,10 @@ private:
 
   bool m_bWindowSizeChanged = false;
   bool m_hidden = false;
+  // `hyprbars:no_buttons`: the title and menus without the buttons, for a
+  // window that draws its own (a Mac window's traffic lights).
+  bool m_noButtons = false;
+  std::vector<SOmarchyFloatingHyprButton> &buttons();
   // The no_bar rule is "csd": no bar while the window decorates itself.
   bool m_bFollowsDecorationMode = false;
   bool m_bWantsServerDecorations = false;
