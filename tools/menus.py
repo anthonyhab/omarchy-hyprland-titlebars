@@ -1,6 +1,8 @@
 """Verify titlebar menus in an isolated nested Hyprland on a private session bus.
 
-  python3 tools/menus.py build/titlebars.so [--artifacts DIR]
+  python3 tools/menus.py build/titlebars.so [--artifacts DIR] [--clients build/clients]
+
+With --clients, check direct declarations and the GTK and Qt examples instead.
 
 A fake app (fakemenu.py) serves a dbusmenu and registers it for a tagged
 window (tagged.c). The check reads the titles off clicks along the bar: each
@@ -28,6 +30,7 @@ from pathlib import Path
 source = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser()
 parser.add_argument('library', type=Path)
+parser.add_argument('--clients', type=Path, help='exercise GTK and Qt examples from this build directory')
 parser.add_argument('--artifacts', type=Path, default=Path('/tmp/omarchy-hyprland-titlebars-menus'))
 args = parser.parse_args()
 args.library = args.library.resolve()
@@ -68,9 +71,8 @@ if hl.plugin and hl.plugin.hyprbars then
   hl.plugin.hyprbars.add_button({ bg_color = "rgb(f7768e)", fg_color = "rgb(1a1b26)", size = 18, icon = "×", action = "true" })
 end
 ''')
-  parent_instances = json.loads(subprocess.check_output(['hyprctl', 'instances', '-j'], text=True))
-  parent_signature = parent_instances[0]['instance'] if parent_instances else None
-  parent_display = str(Path(os.environ['XDG_RUNTIME_DIR']) / parent_instances[0]['wl_socket'])
+  parent_signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+  parent_display = str(Path(os.environ['XDG_RUNTIME_DIR']) / os.environ['WAYLAND_DISPLAY'])
   env = dict(os.environ, XDG_RUNTIME_DIR=str(scratch), AQ_BACKEND='wayland', WAYLAND_DISPLAY=parent_display, HYPRLAND_NO_SD_NOTIFY='1', HYPRLAND_NO_SD_VARS='1',
              XDG_DATA_HOME=str(data))
   env.pop('HYPRLAND_INSTANCE_SIGNATURE', None)
@@ -114,6 +116,61 @@ end
   def capture(name):
     monitor = json.loads(ctl('monitors', '-j'))[0]['name']
     subprocess.run(['grim', '-o', monitor, str(args.artifacts / f'{name}.png')], env=env, check=True)
+
+  def toolkit_checks():
+    def click(x, y):
+      subprocess.run([str(scratch / 'pointer'), '1280', '800'],
+                     input=f'move {x} {y}\nwait 80\ndown\nwait 50\nup\nwait 350\n',
+                     text=True, env=env, check=True, timeout=5)
+
+    for toolkit in ['gtk', 'qt']:
+      output = args.artifacts / f'{toolkit}.log'
+      with output.open('w') as out:
+        app = subprocess.Popen([str(args.clients.resolve() / f'{toolkit}-notes')], stdout=out,
+                               env=dict(env, QT_QPA_PLATFORM='wayland', GDK_BACKEND='wayland', GSK_RENDERER='cairo', GTK_A11Y='none', QT_STYLE_OVERRIDE='Fusion'))
+      children.append(app)
+      wait_for(lambda: json.loads(ctl('clients', '-j')), f'{toolkit} window')
+      time.sleep(.7)
+      x, y = json.loads(ctl('clients', '-j'))[0]['at']
+      capture(toolkit)
+      click(x + 64, y - 15)
+      capture(toolkit + '-popup')
+      if toolkit == 'qt':
+        # Switch to Edit and back within the open menu before selecting New.
+        for offset, name in [(102, 'edit'), (64, 'file')]:
+          subprocess.run([str(scratch / 'pointer'), '1280', '800'],
+                         input=f'move {x + offset} {y - 15}\nwait 250\n',
+                         text=True, env=env, check=True, timeout=5)
+          capture(toolkit + '-' + name)
+      click(x + 88, y + 16)
+      capture(toolkit + '-action')
+      subprocess.run(['wtype', '-M', 'alt', '-k', 'f', '-m', 'alt', '-s', '300'], env=env, check=True)
+      capture(toolkit + '-alt')
+      subprocess.run(['wtype', '-k', 'Home', '-k', 'Return', '-s', '200'], env=env, check=True)
+      assert output.read_text().splitlines() == ['new note'] * 2, toolkit + ' Alt+F'
+      # Make the titlebar too small for any label without hitting the window's minimum size.
+      ctl('eval', 'hl.config({ plugin = { hyprbars = { bar_padding = 349 } } })')
+      time.sleep(.3)
+      capture(toolkit + '-narrow')
+      click(x + 14, y + 12)
+      click(x + 40, y + 42)
+      assert output.read_text().splitlines() == ['new note'] * 3, toolkit + ' narrow fallback'
+      ctl('reload')
+      time.sleep(.3)
+      ctl('plugin', 'unload', str(args.library))
+      time.sleep(.5)
+      capture(toolkit + '-fallback')
+      ctl('plugin', 'load', str(args.library))
+      ctl('reload')
+      time.sleep(.5)
+      capture(toolkit + '-reloaded')
+      click(x + 64, y - 15)
+      click(x + 88, y + 16)
+      assert output.read_text().splitlines() == ['new note'] * 4, toolkit + ' reload'
+      print(f'PASS: {toolkit} titlebar, Alt+F, local fallback and re-registration', flush=True)
+      subprocess.run(['wtype', '-M', 'ctrl', '-k', 'w', '-m', 'ctrl'], env=env, check=True)
+      assert app.wait(timeout=5) == 0
+      wait_for(lambda: not json.loads(ctl('clients', '-j')), 'window close')
 
   def sweep():
     """Clicks along the bar's left half; the Events they made, in order."""
@@ -159,6 +216,12 @@ end
     time.sleep(.3)
     ctl('reload')
     time.sleep(.2)
+    if args.clients:
+      subprocess.run([sys.executable, str(source / 'declarations.py'), str(scratch / 'pointer')], check=True, timeout=20,
+                     env=dict(env, GDK_BACKEND='wayland', GSK_RENDERER='cairo', GTK_A11Y='none'))
+      wait_for(lambda: not json.loads(ctl('clients', '-j')), 'declaration window close')
+      toolkit_checks()
+      sys.exit(0)
     window = subprocess.Popen([str(scratch / 'tagged'), 'oht-menus', TAG], env=env)
     children.append(window)
     wait_for(lambda: json.loads(ctl('clients', '-j')), 'the window')

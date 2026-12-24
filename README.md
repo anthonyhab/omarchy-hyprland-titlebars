@@ -53,7 +53,47 @@ end
 
 ## App menus
 
-A window that has no menu bar of its own can put one in its titlebar, after the icon and title. The app serves its menu over `com.canonical.dbusmenu`, tags its window with `xdg_toplevel_tag_v1`, and registers the pair on the session bus with `org.omarchy.Titlebars`. The bar draws the top-level items and hands a click back as an `Event` whose data is where the item is, so the app opens its own popup there. `menus.hpp` has the protocol and `tools/fakemenu.py` a small app that speaks it. With no app registered, nothing is drawn and nothing changes.
+A Wayland app can put File, Edit and its other menus beside the title. Hyprland draws the labels. The app opens its own popup, so actions, shortcuts, submenus and check marks stay in the toolkit. This is opt-in per window. An app with no integration keeps its usual menu.
+
+### Reuse a toolkit menu
+
+The optional [client libraries](clients) build separately from the plugin. Add `clients` with CMake's `add_subdirectory` and link the target below. Set `OMARCHY_GTK4` or `OMARCHY_QT6` to `OFF` to skip the other toolkit. Neither toolkit is loaded into Hyprland.
+
+**GTK 4.12+** · Link `omarchy-menu-gtk4`. Pass the [application menubar](https://docs.gtk.org/gtk4/method.Application.set_menubar.html) or a window-specific `GMenuModel` containing labeled submenu links. An underscore marks a mnemonic. Use two for a literal underscore.
+
+```c
+#include "omarchy-menu-gtk4.h"
+omarchy_window_set_menubar(GTK_WINDOW(window), gtk_application_get_menubar(app));
+```
+
+Changes to the model are live. Call again if replacing the model, or pass `NULL` to detach. For the automatic local fallback, enable `show-menubar` on the `GtkApplicationWindow` and pass its application model. [GTK example](clients/gtk-notes.c)
+
+**Qt 6 Widgets** · Link `omarchy-menu-qt6`. Attach once to the window's existing [QMenuBar](https://doc.qt.io/qt-6/qmenubar.html) after parenting it. Qt handles `&File`, `&&`, shortcuts and action changes.
+
+```cpp
+#include "omarchy-menu-qt6.h"
+Omarchy::attachMenuBar(window.menuBar());
+```
+
+The adapter uses Qt's private Unix platform service for the Wayland window handle. Build with matching Qt GuiPrivate headers and rebuild with Qt updates. Tested with Qt 6.12.1. [Qt example](clients/qt-notes.cpp)
+
+The adapters keep the local row available until the full menu fits in a left-aligned Omarchy titlebar. They restore it when the bar runs out of room or the plugin goes away. They leave the app's original visibility setting alone on other desktops.
+
+### Declare a menu directly
+
+Use the session bus name `org.omarchy.Titlebars`, object `/org/omarchy/Titlebars` and interface `org.omarchy.Titlebars.AppMenu1`. Export the mapped window with xdg-foreign v2 and keep the export alive. Use the raw handle without a `wayland:` prefix. The D-Bus caller and the Wayland window must belong to the same process.
+
+| Member | Meaning |
+| --- | --- |
+| Method `SetMenu(s handle, a(isb) items)` | Replace the top row with ordered triples of ID, plain label and enabled state. Send an empty array to remove it. |
+| Signal `Presented(s handle, b complete)` | Hide the local row only while complete is true. Assume false initially and whenever the service disappears. |
+| Signal `Activate(s handle, i id, i x, i y)` | Open the matching popup at the bottom left of its label in logical pixels relative to the window content, or run the action directly. |
+
+For example, `[(1, "File", true), (2, "Edit", false)]` shows File and a dimmed Edit. IDs must be unique and nonnegative. Keep IDs stable or allocate new ones when replacing actions so delayed activations cannot select a different item. The limit is 64 items. Labels must be nonempty and single-line, with no tabs. The bar clips them at a UTF-8 boundary within 128 bytes. Invalid updates preserve the previous menu.
+
+Subscribe to both signals from the service before declaring. Only the registering connection gets signals for that window. Watch the bus name and publish again when a new owner appears. Dropping the export, destroying the toplevel or disconnecting releases the registration. [Direct D-Bus example and tests](tools/declarations.py)
+
+The original `RegisterWindow` and `UnregisterWindow` methods still accept xdg-toplevel tags and `com.canonical.dbusmenu` objects. A direct declaration takes priority. [Tagged example](tools/fakemenu.py)
 
 ## Titles
 
@@ -135,7 +175,14 @@ python3 tools/verify.py build/titlebars.so
 
 The verifier needs a running Hyprland session with exactly one Hyprland instance, plus `foot`, `grim`, `wayland-scanner`, `wayland-protocols`, `pkg-config`, and a C compiler. It starts a disposable nested Hyprland with its own runtime directory and never loads the candidate library into the parent compositor. It checks repeated load/reload/unload, interleaved with the Windows XP fork when `/usr/lib/omarchy-windows-xp/hyprbars.so` is installed, and that a loaded plugin the config no longer configures reserves no titlebar space. It then exercises real pointer titlebar dragging to the screen edges without snapping or losing the titlebar off the top, double-click maximize, and restoring a maximized window by dragging its titlebar. A two-window regression check deliberately delays button and double-click commands and changes focus before they run, to verify that actions keep the clicked window as their target. A final check confirms that `workspace_tag`-scoped titlebars release their space immediately when a window is tiled or untagged.
 
-`tools/menus.py build/titlebars.so` checks the app menus the same way, against a fake app on a private session bus.
+The menu checks use a private session bus. The first run covers tagged dbusmenu clients. The second uses PyGObject, `gdbus`, `wtype` and both example apps to exercise direct registration, native popups, Alt+F, local menu fallback and plugin reloads.
+
+```bash
+python3 tools/menus.py build/titlebars.so
+cmake -S clients -B build/clients -DOMARCHY_MENU_EXAMPLES=ON
+cmake --build build/clients
+python3 tools/menus.py build/titlebars.so --clients build/clients
+```
 
 Both open the nested compositor as a window on the session that runs them. Run them in a guest to keep them off a desktop in use.
 

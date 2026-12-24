@@ -310,11 +310,11 @@ static PLUGIN_DESCRIPTION_INFO initializeOmarchyFloating(HANDLE handle) {
     onNewWindow(w);
   }
 
-  OmarchyFloatingMenus::start([](const std::string &tag) {
+  OmarchyFloatingMenus::start([](const std::string &tag, const auto *window) {
     if (!g_pOmarchyFloatingGlobalState)
       return;
     for (auto &b : g_pOmarchyFloatingGlobalState->bars) {
-      if (const auto bar = b.lock(); bar && bar->menuTag() == tag)
+      if (const auto bar = b.lock(); bar && (window ? bar->getOwner().get() == window : bar->menuTag() == tag))
         bar->onMenusChanged();
     }
   });

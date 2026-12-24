@@ -4,10 +4,14 @@
 
 #include <hyprland/src/Compositor.hpp>
 #include <hyprland/src/debug/log/Logger.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/protocols/XDGForeignV2.hpp>
+#include <hyprland/src/protocols/XDGShell.hpp>
 
 #include <sdbus-c++/sdbus-c++.h>
 #include <wayland-server-core.h>
 
+#include <algorithm>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -40,6 +44,17 @@ struct SMenu {
   bool again = false; // changed while a fetch was out
 };
 
+using Window = Desktop::View::CWindow;
+using Declaration = std::vector<sdbus::Struct<int32_t, std::string, bool>>;
+
+struct SDeclared {
+  std::string service;
+  std::string handle;
+  std::vector<SItem> items;
+  CHyprSignalListener exportDestroyed, toplevelDestroyed;
+  bool presented = false;
+};
+
 struct SState {
   std::unique_ptr<sdbus::IConnection> bus;
   std::unique_ptr<sdbus::IObject> registrar;
@@ -49,7 +64,8 @@ struct SState {
   wl_event_source *wakeSource = nullptr;
   wl_event_source *timer = nullptr;
   std::map<std::string, SMenu> menus; // by window tag
-  std::function<void(const std::string &)> changed;
+  std::map<const Window *, SDeclared> declared;
+  Changed changed;
   uint64_t serials = 0;
 };
 
@@ -76,10 +92,17 @@ void fail(const std::string &why) {
   if (g_state)
     for (auto &[tag, _] : g_state->menus)
       tags.push_back(tag);
+  std::vector<const Window *> windows;
+  if (g_state)
+    for (auto &[window, _] : g_state->declared)
+      windows.push_back(window);
   stop();
-  if (changed)
+  if (changed) {
+    for (auto window : windows)
+      changed({}, window);
     for (auto &tag : tags)
-      changed(tag);
+      changed(tag, nullptr);
+  }
 }
 
 // Runs what the bus has for us, then asks the event loop to wake us for what
@@ -108,8 +131,12 @@ void pump() {
 }
 
 std::string clip(std::string s) {
-  if (s.size() > MAX_LABEL)
-    s.resize(MAX_LABEL);
+  if (s.size() > MAX_LABEL) {
+    size_t end = MAX_LABEL;
+    while ((s[end] & 0xc0) == 0x80)
+      --end;
+    s.resize(end);
+  }
   return s;
 }
 
@@ -172,7 +199,7 @@ void fetch(const std::string &tag) {
                                          [](const SItem &a, const SItem &b) { return a.id == b.id && a.label == b.label && a.enabled == b.enabled; });
             if (!same) {
               menu.items = std::move(items);
-              g_state->changed(tag);
+              g_state->changed(tag, nullptr);
             }
           }
           if (menu.again)
@@ -186,7 +213,7 @@ void fetch(const std::string &tag) {
 
 void forget(const std::string &tag) {
   if (g_state->menus.erase(tag))
-    g_state->changed(tag);
+    g_state->changed(tag, nullptr);
 }
 
 void registerWindow(const std::string &tag, const sdbus::ObjectPath &path, const std::string &sender) {
@@ -215,8 +242,100 @@ void registerWindow(const std::string &tag, const sdbus::ObjectPath &path, const
   const bool had = it != g_state->menus.end() && !it->second.items.empty();
   g_state->menus.insert_or_assign(tag, std::move(menu));
   if (had)
-    g_state->changed(tag);
+    g_state->changed(tag, nullptr);
   fetch(tag);
+}
+
+void notifyPresented(SDeclared &menu, bool complete) {
+  if (menu.presented == complete)
+    return;
+  try {
+    auto signal = g_state->registrar->createSignal(sdbus::InterfaceName{REGISTRAR}, sdbus::SignalName{"Presented"});
+    signal.setDestination(menu.service);
+    signal << menu.handle << complete;
+    g_state->registrar->emitSignal(signal);
+    menu.presented = complete;
+    // Never dispatch incoming bus traffic from a render pass.
+    wl_event_source_timer_update(g_state->timer, 1);
+  } catch (const std::exception &e) {
+    LOG(Log::WARN, "[hyprbars] menus: presentation notification failed: {}", e.what());
+  }
+}
+
+void clearDeclared(const Window *window) {
+  if (!g_state)
+    return;
+  if (auto node = g_state->declared.extract(window); node) {
+    notifyPresented(node.mapped(), false);
+    g_state->changed({}, window);
+  }
+}
+
+// Resolve the handle only after the async credentials reply. The window may
+// have closed in the meantime. No title, class or focus matching is involved.
+void setMenu(SDeclared menu, uint32_t pid) {
+  const auto &handle = menu.handle;
+  const auto exported = PROTO::xdgForeignExporter ? PROTO::xdgForeignExporter->getExported(handle) : nullptr;
+  const auto surface = exported ? exported->xdgSurf().lock() : nullptr;
+  const auto window = surface ? surface->m_window.lock() : nullptr;
+  if (!window || !pid || window->backend().pid() != static_cast<pid_t>(pid))
+    throw sdbus::Error(sdbus::Error::Name{"org.freedesktop.DBus.Error.AccessDenied"}, "expected an exported window of the caller");
+
+  const auto key = window.get();
+  auto it = g_state->declared.find(key);
+  if (it != g_state->declared.end() && it->second.service != menu.service)
+    throw sdbus::Error(sdbus::Error::Name{"org.freedesktop.DBus.Error.AccessDenied"}, "window already registered");
+  if (menu.items.empty()) {
+    if (it != g_state->declared.end() && it->second.handle == handle)
+      clearDeclared(key);
+    return;
+  }
+  if (it == g_state->declared.end() && g_state->declared.size() >= MAX_WINDOWS)
+    throw sdbus::Error(sdbus::Error::Name{"org.freedesktop.DBus.Error.LimitsExceeded"}, "too many windows");
+
+  if (it != g_state->declared.end()) {
+    if (it->second.handle == handle)
+      menu.presented = it->second.presented;
+    else
+      notifyPresented(it->second, false);
+  }
+  menu.exportDestroyed = exported->m_events.destroy.listen([key] { clearDeclared(key); });
+  menu.toplevelDestroyed = surface->m_events.destroy.listen([key] { clearDeclared(key); });
+  g_state->declared.insert_or_assign(key, std::move(menu));
+  g_state->changed({}, key);
+}
+
+void declareMenu(sdbus::Result<> &&result, std::string handle, Declaration items) {
+  if (items.size() > MAX_ITEMS || handle.empty() || handle.size() > 256) {
+    result.returnError(sdbus::Error(sdbus::Error::Name{"org.freedesktop.DBus.Error.InvalidArgs"}, "expected a handle and at most 64 items"));
+    return;
+  }
+  const std::string sender = g_state->registrar->getCurrentlyProcessedMessage().getSender();
+  SDeclared menu;
+  menu.service = sender;
+  menu.handle = std::move(handle);
+  for (const auto &item : items) {
+    const auto id = std::get<0>(item);
+    const auto &label = std::get<1>(item);
+    if (id < 0 || label.empty() || label.find_first_of("\r\n\t") != std::string::npos ||
+        std::ranges::any_of(menu.items, [id](const SItem &old) { return old.id == id; }))
+      return result.returnError(sdbus::Error(sdbus::Error::Name{"org.freedesktop.DBus.Error.InvalidArgs"}, "expected unique nonnegative IDs and single-line labels"));
+    menu.items.push_back({id, clip(label), std::get<2>(item)});
+  }
+  auto reply = std::make_shared<sdbus::Result<>>(std::move(result));
+  g_state->daemon->callMethodAsync("GetConnectionUnixProcessID")
+      .onInterface("org.freedesktop.DBus")
+      .withArguments(sender)
+      .uponReplyInvoke([menu = std::move(menu), reply](std::optional<sdbus::Error> error, uint32_t pid) {
+        if (error)
+          return reply->returnError(*error);
+        try {
+          setMenu(menu, pid);
+        } catch (const sdbus::Error &e) {
+          return reply->returnError(e);
+        }
+        reply->returnResults();
+      });
 }
 
 void onOwnerChanged(sdbus::Message message) {
@@ -224,6 +343,11 @@ void onOwnerChanged(sdbus::Message message) {
   message >> name >> before >> after;
   if (!after.empty() || !g_state)
     return;
+  for (auto it = g_state->declared.begin(); it != g_state->declared.end();) {
+    auto current = it++;
+    if (current->second.service == name)
+      clearDeclared(current->first);
+  }
   std::vector<std::string> gone;
   for (auto &[tag, menu] : g_state->menus)
     if (menu.service == name)
@@ -234,7 +358,7 @@ void onOwnerChanged(sdbus::Message message) {
 
 } // namespace
 
-void start(std::function<void(const std::string &tag)> changed) {
+void start(Changed changed) {
   if (g_state)
     return;
   g_state = std::make_unique<SState>();
@@ -246,7 +370,10 @@ void start(std::function<void(const std::string &tag)> changed) {
     state.registrar = sdbus::createObject(*state.bus, sdbus::ObjectPath{PATH});
     auto *registrar = state.registrar.get();
     registrar
-        ->addVTable(sdbus::registerMethod("RegisterWindow")
+        ->addVTable(sdbus::registerMethod("SetMenu").withInputParamNames("handle", "items").implementedAs(declareMenu),
+                    sdbus::registerSignal("Presented").withParameters<std::string, bool>("handle", "complete"),
+                    sdbus::registerSignal("Activate").withParameters<std::string, int32_t, int32_t, int32_t>("handle", "id", "x", "y"),
+                    sdbus::registerMethod("RegisterWindow")
                         .withInputParamNames("tag", "menu")
                         .implementedAs([registrar](const std::string &tag, const sdbus::ObjectPath &path) {
                           const char *sender = registrar->getCurrentlyProcessedMessage().getSender();
@@ -302,16 +429,42 @@ void stop() {
   state->bus.reset();
 }
 
-const std::vector<SItem> &items(const std::string &tag) {
+const std::vector<SItem> &items(const PHLWINDOW &window, const std::string &tag) {
   if (!g_state)
     return NO_ITEMS;
+  if (auto it = g_state->declared.find(window.get()); it != g_state->declared.end())
+    return it->second.items;
   const auto it = g_state->menus.find(tag);
   return it == g_state->menus.end() ? NO_ITEMS : it->second.items;
 }
 
-void click(const std::string &tag, int32_t id, int32_t x, int32_t y) {
+bool declared(const PHLWINDOW &window) {
+  return g_state && g_state->declared.contains(window.get());
+}
+
+void presented(const PHLWINDOW &window, bool complete) {
   if (!g_state)
     return;
+  if (auto it = g_state->declared.find(window.get()); it != g_state->declared.end())
+    notifyPresented(it->second, complete);
+}
+
+void click(const PHLWINDOW &window, const std::string &tag, int32_t id, int32_t x, int32_t y) {
+  if (!g_state)
+    return;
+  if (auto it = g_state->declared.find(window.get()); it != g_state->declared.end()) {
+    const auto &menu = it->second;
+    try {
+      auto signal = g_state->registrar->createSignal(sdbus::InterfaceName{REGISTRAR}, sdbus::SignalName{"Activate"});
+      signal.setDestination(menu.service);
+      signal << menu.handle << id << x << y;
+      g_state->registrar->emitSignal(signal);
+    } catch (const std::exception &e) {
+      LOG(Log::WARN, "[hyprbars] menus: activation failed: {}", e.what());
+    }
+    pump();
+    return;
+  }
   const auto it = g_state->menus.find(tag);
   if (it == g_state->menus.end()) {
     LOG(Log::INFO, "[hyprbars] menus: click on {} item {}: no menu registered", tag, id);
