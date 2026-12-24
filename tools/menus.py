@@ -3,6 +3,7 @@
   python3 tools/menus.py build/titlebars.so [--artifacts DIR] [--clients build/clients]
 
 With --clients, check direct declarations and the GTK and Qt examples instead.
+Add --automatic to run examples built without the adapters and discover their menus at startup.
 
 A fake app (fakemenu.py) serves a dbusmenu and registers it for a tagged
 window (tagged.c). The check reads the titles off clicks along the bar: each
@@ -30,10 +31,13 @@ from pathlib import Path
 source = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser()
 parser.add_argument('library', type=Path)
+parser.add_argument('--automatic', action='store_true', help='load toolkit modules into unlinked examples')
 parser.add_argument('--clients', type=Path, help='exercise GTK and Qt examples from this build directory')
 parser.add_argument('--artifacts', type=Path, default=Path('/tmp/omarchy-hyprland-titlebars-menus'))
 args = parser.parse_args()
 args.library = args.library.resolve()
+if args.automatic and not args.clients:
+  parser.error('--automatic requires --clients')
 
 if os.environ.get('OHT_PRIVATE_BUS') != '1':
   env = dict(os.environ, OHT_PRIVATE_BUS='1')
@@ -123,11 +127,28 @@ end
                      input=f'move {x} {y}\nwait 80\ndown\nwait 50\nup\nwait 350\n',
                      text=True, env=env, check=True, timeout=5)
 
-    for toolkit in ['gtk', 'qt']:
+    # Use the compositor keymap for GTK 3. A temporary wtype keymap
+    # does not activate GTK 3 accelerators even in an unmodified app.
+    def shortcut(mods, key):
+      for state in ['down', 'up']:
+        ctl('eval', f'hl.dispatch(hl.dsp.send_key_state({{ mods = "{mods}", key = "{key}", state = "{state}" }}))')
+      time.sleep(.25)
+    programs = ['gtk', 'qt']
+    app_env = dict(env, QT_QPA_PLATFORM='wayland', GDK_BACKEND='wayland', GSK_RENDERER='cairo', GTK_A11Y='none', QT_STYLE_OVERRIDE='Fusion')
+    if args.automatic:
+      modules = args.clients.resolve() / 'modules'
+      programs.extend(['gtk3', 'gtk-embedded'])
+      app_env.update(QT_PLUGIN_PATH=str(modules), QT_QPA_GENERIC_PLUGINS='omarchy-menus', GTK_PATH=str(modules),
+                     GTK3_MODULES=str(modules / 'libomarchy-gtk3.so'), NO_AT_BRIDGE='1')
+    for toolkit in programs:
       output = args.artifacts / f'{toolkit}.log'
       with output.open('w') as out:
-        app = subprocess.Popen([str(args.clients.resolve() / f'{toolkit}-notes')], stdout=out,
-                               env=dict(env, QT_QPA_PLATFORM='wayland', GDK_BACKEND='wayland', GSK_RENDERER='cairo', GTK_A11Y='none', QT_STYLE_OVERRIDE='Fusion'))
+        program = ('stock-' if args.automatic else '') + f'{toolkit}-notes'
+        command = [sys.executable, str(source / 'gtk3-notes.py')] if toolkit == 'gtk3' else [str(args.clients.resolve() / program)]
+        if toolkit == 'gtk-embedded':
+          command = [str(args.clients.resolve() / 'stock-gtk-notes')]
+        child_env = dict(app_env, NOTES_EMBEDDED_BAR='1') if toolkit == 'gtk-embedded' else app_env
+        app = subprocess.Popen(command, stdout=out, env=child_env)
       children.append(app)
       wait_for(lambda: json.loads(ctl('clients', '-j')), f'{toolkit} window')
       time.sleep(.7)
@@ -144,9 +165,15 @@ end
           capture(toolkit + '-' + name)
       click(x + 88, y + 16)
       capture(toolkit + '-action')
-      subprocess.run(['wtype', '-M', 'alt', '-k', 'f', '-m', 'alt', '-s', '300'], env=env, check=True)
-      capture(toolkit + '-alt')
-      subprocess.run(['wtype', '-k', 'Home', '-k', 'Return', '-s', '200'], env=env, check=True)
+      assert output.read_text().splitlines() == ['new note'], toolkit + ' titlebar action'
+      if toolkit == 'gtk3':
+        shortcut('ALT', 'f')
+        capture(toolkit + '-alt')
+        shortcut('', 'Return')
+      else:
+        subprocess.run(['wtype', '-M', 'alt', '-k', 'f', '-m', 'alt', '-s', '300'], env=env, check=True)
+        capture(toolkit + '-alt')
+        subprocess.run(['wtype', '-k', 'Home', '-k', 'Return', '-s', '200'], env=env, check=True)
       assert output.read_text().splitlines() == ['new note'] * 2, toolkit + ' Alt+F'
       # Make the titlebar too small for any label without hitting the window's minimum size.
       ctl('eval', 'hl.config({ plugin = { hyprbars = { bar_padding = 349 } } })')
@@ -167,10 +194,13 @@ end
       click(x + 64, y - 15)
       click(x + 88, y + 16)
       assert output.read_text().splitlines() == ['new note'] * 4, toolkit + ' reload'
-      print(f'PASS: {toolkit} titlebar, Alt+F, local fallback and re-registration', flush=True)
-      subprocess.run(['wtype', '-M', 'ctrl', '-k', 'w', '-m', 'ctrl'], env=env, check=True)
+      if toolkit == 'gtk3':
+        shortcut('CTRL', 'w')
+      else:
+        subprocess.run(['wtype', '-M', 'ctrl', '-k', 'w', '-m', 'ctrl'], env=env, check=True)
       assert app.wait(timeout=5) == 0
       wait_for(lambda: not json.loads(ctl('clients', '-j')), 'window close')
+      print(f'PASS: {toolkit} titlebar, Alt+F, local fallback, re-registration and Ctrl+W', flush=True)
 
   def sweep():
     """Clicks along the bar's left half; the Events they made, in order."""

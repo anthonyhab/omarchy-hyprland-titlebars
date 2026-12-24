@@ -24,6 +24,12 @@ If a build ever keeps a session from starting, the next login gets the packaged 
 
 It needs `cmake`, a C++ compiler and `sdbus-cpp`, which `hyprland` already depends on.
 
+## Automatic menus
+
+Run `titlebars-app-menus automatic on` after installation to enable [menu discovery in existing apps](../README.md#automatic-menus-for-existing-apps). This builds the GTK 3, GTK 4 and Qt 6 modules under your home directory and links `~/.config/uwsm/env.d/60-titlebar-menus` to the session settings. You need the development files for `gtk3`, `gtk4`, and `qt6-base`, including Qt's private GUI headers. The existing update service rebuilds the modules when those packages or the source change.
+
+The setting takes effect at the next login. `titlebars-app-menus automatic off` removes that link for the next login and leaves direct app integrations available. `titlebars-app-menus off` also skips the modules while the titlebar plugin is disabled.
+
 ## What happens on an update
 
 A user path unit runs `titlebars-app-menus ensure` after every pacman transaction, and a service runs it at login. It waits for pacman to finish, and builds when the Hyprland binary, the libraries that share its ABI or this source changed. A build is offered to Hyprland only after these checks:

@@ -177,8 +177,11 @@ private:
 } // namespace
 
 void attachMenuBar(QMenuBar *bar) {
-  if (bar && !bar->findChild<Menu *>(QString(), Qt::FindDirectChildrenOnly))
+  // The app and the generic plugin can each carry a copy of this library.
+  if (bar && !bar->property("_omarchy_menus_attached").toBool()) {
+    bar->setProperty("_omarchy_menus_attached", true);
     new Menu(bar);
+  }
 }
 } // namespace Omarchy
 

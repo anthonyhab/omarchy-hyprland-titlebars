@@ -53,7 +53,21 @@ end
 
 ## App menus
 
-A Wayland app can put File, Edit and its other menus beside the title. Hyprland draws the labels. The app opens its own popup, so actions, shortcuts, submenus and check marks stay in the toolkit. This is opt-in per window. An app with no integration keeps its usual menu.
+A Wayland app can put File, Edit and its other menus beside the title. Hyprland draws the labels. The app opens its own popup, so actions, shortcuts, submenus and check marks stay in the toolkit. Existing apps can use automatic discovery. Apps can also integrate directly, one window at a time.
+
+### Automatic menus for existing apps
+
+After [installing this branch](app-menus/README.md), run `titlebars-app-menus automatic on` once and log in again. Supported Wayland apps pick up the modules at startup without source changes. Each window keeps its normal menu until the whole row fits in the titlebar. Narrow windows and windows without a titlebar fall back to the original row.
+
+| Toolkit | What the desktop module recognizes |
+| --- | --- |
+| [Qt 6 Widgets](https://doc.qt.io/qt-6/qguiapplication.html#supported-command-line-options) | A `QMainWindow` with its standard `QMenuBar`. Native global bars and bars containing corner widgets are skipped. |
+| [GTK 3.24](https://docs.gtk.org/gtk3/running.html#gtk3_modules) | A `GtkMenuBar` with labeled submenu items. It reuses the actual `GtkMenu` popups. |
+| [GTK 4.12+](https://docs.gtk.org/gtk4/running.html#gtk_path) | An enabled application menubar or a `GtkPopoverMenuBar` at the top of the window’s main vertical box. GTK 4 discovery depends on its versioned GIO module scan and may vary across builds. |
+
+The modules load inside applications through their toolkit plugin paths. GTK 4 uses the scan of the `immodules` directory without registering an input method. Qt requires the same Qt build as the module. Apps that isolate their environment, bundle a different toolkit, use X11, draw custom menus or provide only a hamburger button may keep their own UI.
+
+Use `OMARCHY_MENUS_DISABLE=1` in an app's launch environment to skip automatic discovery for that process. Run `titlebars-app-menus automatic off` to disable it for the next login. Direct integrations continue to work.
 
 ### Reuse a toolkit menu
 
@@ -175,13 +189,14 @@ python3 tools/verify.py build/titlebars.so
 
 The verifier needs a running Hyprland session with exactly one Hyprland instance, plus `foot`, `grim`, `wayland-scanner`, `wayland-protocols`, `pkg-config`, and a C compiler. It starts a disposable nested Hyprland with its own runtime directory and never loads the candidate library into the parent compositor. It checks repeated load/reload/unload, interleaved with the Windows XP fork when `/usr/lib/omarchy-windows-xp/hyprbars.so` is installed, and that a loaded plugin the config no longer configures reserves no titlebar space. It then exercises real pointer titlebar dragging to the screen edges without snapping or losing the titlebar off the top, double-click maximize, and restoring a maximized window by dragging its titlebar. A two-window regression check deliberately delays button and double-click commands and changes focus before they run, to verify that actions keep the clicked window as their target. A final check confirms that `workspace_tag`-scoped titlebars release their space immediately when a window is tiled or untagged.
 
-The menu checks use a private session bus. The first run covers tagged dbusmenu clients. The second uses PyGObject, `gdbus`, `wtype` and both example apps to exercise direct registration, native popups, Alt+F, local menu fallback and plugin reloads.
+The menu checks use a private session bus. The first run covers tagged dbusmenu clients. The second uses PyGObject, `gdbus`, `wtype` and both example apps to exercise direct registration, native popups, Alt+F, local menu fallback and plugin reloads. The third exercises the same interactions in GTK 3, GTK 4 and Qt 6 apps built without the adapters.
 
 ```bash
 python3 tools/menus.py build/titlebars.so
-cmake -S clients -B build/clients -DOMARCHY_MENU_EXAMPLES=ON
+cmake -S clients -B build/clients -DOMARCHY_MENU_EXAMPLES=ON -DOMARCHY_AUTO_MENUS=ON
 cmake --build build/clients
 python3 tools/menus.py build/titlebars.so --clients build/clients
+python3 tools/menus.py build/titlebars.so --clients build/clients --automatic
 ```
 
 Both open the nested compositor as a window on the session that runs them. Run them in a guest to keep them off a desktop in use.
