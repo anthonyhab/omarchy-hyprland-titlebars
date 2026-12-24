@@ -75,6 +75,7 @@ COmarchyFloatingHyprBar::COmarchyFloatingHyprBar(PHLWINDOW pWindow) : IHyprWindo
 }
 
 COmarchyFloatingHyprBar::~COmarchyFloatingHyprBar() {
+  OmarchyFloatingMenus::presented(getOwner(), false);
   clearTopEdgeCursor();
   if (g_pOmarchyFloatingGlobalState)
     std::erase(g_pOmarchyFloatingGlobalState->bars, m_self);
@@ -531,7 +532,9 @@ void COmarchyFloatingHyprBar::renderBarTitle(const Vector2D &bufferSize, const f
   const auto scaledButtonsSize = buttonSizes * scale;
   const auto scaledBarPadding = BARPADDING * scale;
   const int paddingTotal = scaledBarPadding * 2 + scaledButtonsSize + (ALIGN != "left" ? scaledButtonsSize : 0) + (iconTexture(scale) ? std::round(iconSpace() * scale) : 0);
-  const int maxWidth = std::clamp(static_cast<int>(bufferSize.x - paddingTotal), 0, INT_MAX);
+  int maxWidth = std::clamp(static_cast<int>(bufferSize.x - paddingTotal), 0, INT_MAX);
+  if (!m_menuLabels.empty() && ALIGN == "left" && OmarchyFloatingMenus::declared(getOwner()))
+    maxWidth /= 3;
 
   if (m_szLastTitle.empty() || maxWidth < 1 || scaledSize < 1) {
     m_pTextTex = nullptr;
@@ -813,13 +816,17 @@ void COmarchyFloatingHyprBar::draw(Render::CRenderContext &ctx, PHLMONITOR pMoni
     damageEntire();
   }
 
-  if (m_hidden || !validMapped(m_pWindow) || !ENABLED)
+  if (m_hidden || !validMapped(m_pWindow) || !ENABLED) {
+    OmarchyFloatingMenus::presented(getOwner(), false);
     return;
+  }
 
   const auto PWINDOW = m_pWindow.lock();
 
-  if (!PWINDOW->m_ruleApplicator->decorate().valueOrDefault())
+  if (!PWINDOW->m_ruleApplicator->decorate().valueOrDefault()) {
+    OmarchyFloatingMenus::presented(PWINDOW, false);
     return;
+  }
 
   auto data = COmarchyFloatingBarPassElement::SBarData{m_self, a};
   Render::IHyprRenderer::addPassElement(ctx, makeUnique<COmarchyFloatingBarPassElement>(data));
@@ -857,6 +864,7 @@ void COmarchyFloatingHyprBar::renderPass(Render::CRenderContext &ctx, PHLMONITOR
   const bool SHOULDBLUR = ENABLEBLUR && *PENABLEBLURGLOBAL && !ctx.m_renderingSnapshot && color.a < 1.F;
 
   if (HEIGHT < 1) {
+    OmarchyFloatingMenus::presented(PWINDOW, false);
     if (m_iLastHeight != HEIGHT) {
       g_pDecorationPositioner->repositionDeco(this);
       PWINDOW->layoutTarget()->recalc();
@@ -1069,6 +1077,10 @@ void COmarchyFloatingHyprBar::renderPass(Render::CRenderContext &ctx, PHLMONITOR
     else if (ICONTEX)
       start += iconSize();
     renderMenus(ctx, textBox, SCALE, a, start, DECOBOX.w - BARPADDING - (BUTTONSRIGHT ? buttonSizes : 0));
+  } else if (!m_menuLabels.empty()) {
+    for (auto &label : m_menuLabels)
+      label.w = 0;
+    OmarchyFloatingMenus::presented(PWINDOW, false);
   }
 
   renderBarButtons(ctx, &textBox, pMonitor->m_scale, a);
@@ -1110,8 +1122,10 @@ void COmarchyFloatingHyprBar::onConfigReloaded() {
   // Bars start disabled, so the reload that enables them has to make room for
   // them, as a change in m_hidden does.
   const auto ENABLED = g_pOmarchyFloatingGlobalState->config.enabled->value();
-  if (!ENABLED)
+  if (!ENABLED) {
+    OmarchyFloatingMenus::presented(getOwner(), false);
     clearTopEdgeCursor();
+  }
   if (m_bLastEnabledState != ENABLED) {
     m_bLastEnabledState = ENABLED;
     if (const auto PWINDOW = m_pWindow.lock(); PWINDOW)
@@ -1182,8 +1196,10 @@ void COmarchyFloatingHyprBar::updateRules() {
                        .value_or(0));
 
   if (prevHidden != m_hidden) {
-    if (m_hidden)
+    if (m_hidden) {
+      OmarchyFloatingMenus::presented(PWINDOW, false);
       clearTopEdgeCursor();
+    }
     g_pDecorationPositioner->repositionDeco(this);
     if (const auto monitor = PWINDOW->m_monitor.lock())
       monitor->m_scheduledRecalc = true;
@@ -1262,7 +1278,7 @@ void COmarchyFloatingHyprBar::damageOnMenuHover() {
 void COmarchyFloatingHyprBar::openMenu(int index) {
   const auto PWINDOW = m_pWindow.lock();
   const auto &label = m_menuLabels[index];
-  if (!PWINDOW || !label.enabled)
+  if (!PWINDOW || !label.enabled || m_bMenusDirty)
     return;
   // The app draws it just under the bar where the title starts, so the click
   // says where that is from the window's top left.
@@ -1270,7 +1286,7 @@ void COmarchyFloatingHyprBar::openMenu(int index) {
   const auto WORKSPACEOFFSET = PWORKSPACE && !(PWINDOW->m_state & Desktop::View::WINDOW_STATE_PINNED) ? PWORKSPACE->m_renderOffset->value() : Vector2D();
   const auto content = PWINDOW->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) + WORKSPACEOFFSET;
   const auto x = static_cast<int32_t>(std::round(assignedBoxGlobal().x + label.x - content.x));
-  OmarchyFloatingMenus::click(menuTag(), label.id, x, 0);
+  OmarchyFloatingMenus::click(PWINDOW, menuTag(), label.id, x, 0);
   if (m_iMenuOpen < 0)
     m_bMenuGrabbed = false; // a fresh menu, not one switched in its popup
   m_iMenuOpen = label.id;
@@ -1313,6 +1329,7 @@ std::string COmarchyFloatingHyprBar::menuTag() {
 
 void COmarchyFloatingHyprBar::onMenusChanged() {
   m_bMenusDirty = true;
+  m_iMenuOpen = -1;
   damageEntire();
 }
 
@@ -1321,8 +1338,9 @@ void COmarchyFloatingHyprBar::refreshMenus() {
     return;
   m_bMenusDirty = false;
   m_iMenuHover = -1;
+  m_titleTexByScale.clear();
   m_menuLabels.clear();
-  for (const auto &item : OmarchyFloatingMenus::items(menuTag()))
+  for (const auto &item : OmarchyFloatingMenus::items(getOwner(), menuTag()))
     m_menuLabels.push_back({.id = item.id, .label = item.label, .enabled = item.enabled});
 }
 
@@ -1351,6 +1369,8 @@ void COmarchyFloatingHyprBar::renderMenus(Render::CRenderContext &ctx, const CBo
   // last that fits keeps none from a wider frame before.
   for (auto &l : m_menuLabels)
     l.w = 0;
+  const auto window = getOwner();
+  const bool native = OmarchyFloatingMenus::declared(window);
   float x = startX;
   for (size_t i = 0; i < m_menuLabels.size(); ++i) {
     auto &l = m_menuLabels[i];
@@ -1358,8 +1378,8 @@ void COmarchyFloatingHyprBar::renderMenus(Render::CRenderContext &ctx, const CBo
       l.tex.clear();
     auto &tex = l.tex[key];
     if (!tex || tex->m_texID == 0)
-      // The first is the app's own menu, bold as on the Mac.
-      tex = g_pHyprRenderer->renderText(l.label, COLOR, static_cast<int>(std::round(SIZE * scale)), false, FONT, 0, i == 0 ? 700 : WEIGHT.m_value);
+      // The legacy first item names the app. Toolkit bars usually begin with File.
+      tex = g_pHyprRenderer->renderText(l.label, COLOR, static_cast<int>(std::round(SIZE * scale)), false, FONT, 0, i == 0 && !native ? 700 : WEIGHT.m_value);
     if (!tex || tex->m_texID == 0)
       continue;
     const float w = tex->m_size.x / scale + 2 * PAD;
@@ -1367,18 +1387,35 @@ void COmarchyFloatingHyprBar::renderMenus(Render::CRenderContext &ctx, const CBo
       break; // the rest don't fit; they keep w = 0 and take no clicks
     l.x = x;
     l.w = w;
+    x += w;
+  }
 
+  // If a toolkit bar doesn't fit, leave its local row in charge. Legacy
+  // clients have no such fallback and keep the prefix that fits.
+  if (native) {
+    const bool complete = std::ranges::all_of(m_menuLabels, [](const auto &l) { return l.w > 0; });
+    OmarchyFloatingMenus::presented(window, complete);
+    if (!complete) {
+      for (auto &label : m_menuLabels)
+        label.w = 0;
+      return;
+    }
+  }
+  for (size_t i = 0; i < m_menuLabels.size(); ++i) {
+    auto &l = m_menuLabels[i];
+    if (l.w <= 0)
+      continue;
+    const auto &tex = l.tex.at(key);
     // The open menu's title stays lit while the pointer is in its menu.
     const bool OPEN = l.id == m_iMenuOpen && g_pSeatManager->m_seatGrab;
     if ((static_cast<int>(i) == m_iMenuHover || OPEN) && l.enabled) {
       auto hover = COLOR;
       hover.a = 0.18 * a;
-      CBox box = {barBox.x + x * scale, barBox.y + (barBox.h - HOVERH * scale) / 2.0, w * scale, HOVERH * scale};
+      CBox box = {barBox.x + l.x * scale, barBox.y + (barBox.h - HOVERH * scale) / 2.0, l.w * scale, HOVERH * scale};
       g_pHyprOpenGL->renderRect(ctx, box.round(), hover, {.round = rounding});
     }
 
-    CBox textBox = {barBox.x + (x + PAD) * scale, barBox.y + (barBox.h - tex->m_size.y) / 2.0, tex->m_size.x, tex->m_size.y};
+    CBox textBox = {barBox.x + (l.x + PAD) * scale, barBox.y + (barBox.h - tex->m_size.y) / 2.0, tex->m_size.x, tex->m_size.y};
     g_pHyprOpenGL->renderTexture(ctx, tex, textBox.round(), {.a = a * (l.enabled ? 1.F : 0.45F)});
-    x += w;
   }
 }

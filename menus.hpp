@@ -2,24 +2,19 @@
 
 // Window menus for the titlebar, read over D-Bus.
 //
-// A client registers a window's menu with the registrar this plugin owns on
-// the session bus, keyed by the window's xdg-toplevel tag:
+// Session bus name org.omarchy.Titlebars, object /org/omarchy/Titlebars,
+// interface org.omarchy.Titlebars.AppMenu1. Applications own the popups.
 //
-//   service   org.omarchy.Titlebars
-//   object    /org/omarchy/Titlebars
-//   interface org.omarchy.Titlebars.AppMenu1
-//     RegisterWindow(s tag, o menu)   the caller serves com.canonical.dbusmenu at `menu`
-//     UnregisterWindow(s tag)
+//   SetMenu(s xdgForeignHandle, a(isb) items) replaces the top row.
+//   Presented(s handle, b complete) tells the app when it can hide its row.
+//   Activate(s handle, i id, i x, i y) requests a popup at the label's
+//   bottom left, in logical pixels relative to the window content.
 //
-// The titlebar shows the menu's top-level items. A click on one sends the
-// menu's Event(id, "clicked", (ii) x y, timestamp), where x y is the item's
-// bottom-left corner in logical pixels from the window's top-left (y is 0:
-// just under the bar). The client shows the dropdown itself: the plugin draws
-// no menus.
-//
-// Everything runs on Hyprland's event loop and nothing waits on the bus: a
-// slow or gone client costs the compositor nothing.
+// Tagged clients can still use RegisterWindow(s tag, o menu) with a
+// com.canonical.dbusmenu object and UnregisterWindow(s tag). They receive
+// Event(id, "clicked", (ii) x y, timestamp) at the same coordinates.
 
+#include <hyprland/src/desktop/DesktopTypes.hpp>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -33,16 +28,19 @@ struct SItem {
   bool enabled = true;
 };
 
-// Connects to the session bus and owns the registrar's name. `changed` runs
-// with a window tag whenever that window's menu items change or go.
-void start(std::function<void(const std::string &tag)> changed);
+// A change identifies either an exported window or a legacy tag.
+using Changed = std::function<void(const std::string &tag, const Desktop::View::CWindow *window)>;
+void start(Changed changed);
 void stop();
 
-// The top-level items for the window with this xdg-toplevel tag; empty when
-// it has no menu.
-const std::vector<SItem> &items(const std::string &tag);
+// A declaration on the window takes precedence over a tagged dbusmenu.
+const std::vector<SItem> &items(const PHLWINDOW &window, const std::string &tag);
 
-void click(const std::string &tag, int32_t id, int32_t x, int32_t y);
+// Only suppress a toolkit's local row while every title is accessible.
+void presented(const PHLWINDOW &window, bool complete);
+bool declared(const PHLWINDOW &window);
+
+void click(const PHLWINDOW &window, const std::string &tag, int32_t id, int32_t x, int32_t y);
 
 // "_File" -> "File", "__" -> "_" (dbusmenu marks mnemonics with underscores).
 std::string plainLabel(const std::string &label);
