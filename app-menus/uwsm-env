@@ -1,0 +1,9 @@
+# Optional toolkit modules for applications started in this login.
+oht_dir="$HOME/.local/share/omarchy-titlebars-app-menus"
+if [ ! -e "$oht_dir/disabled" ] && [ -d "$oht_dir/modules" ]; then
+  export GTK3_MODULES="${GTK3_MODULES:+$GTK3_MODULES:}$oht_dir/modules/libomarchy-gtk3.so"
+  export GTK_PATH="$oht_dir/modules${GTK_PATH:+:$GTK_PATH}"
+  export QT_PLUGIN_PATH="$oht_dir/modules${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
+  export QT_QPA_GENERIC_PLUGINS="${QT_QPA_GENERIC_PLUGINS:+$QT_QPA_GENERIC_PLUGINS,}omarchy-menus"
+fi
+unset oht_dir

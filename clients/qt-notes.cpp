@@ -1,6 +1,9 @@
+#ifndef STOCK_APP
 #include "omarchy-menu-qt6.h"
+#endif
 #include <QApplication>
 #include <QMainWindow>
+#include <QMenuBar>
 #include <QPlainTextEdit>
 #include <cstdio>
 
@@ -20,7 +23,9 @@ int main(int argc, char **argv) {
   });
   file->addAction("&Close", QKeySequence::Close, &window, &QWidget::close);
   window.menuBar()->addMenu("&Edit")->addAction("&Undo", QKeySequence::Undo, editor, &QPlainTextEdit::undo);
+#ifndef STOCK_APP
   Omarchy::attachMenuBar(window.menuBar());
+#endif
   window.show();
   return app.exec();
 }

@@ -11,6 +11,7 @@ Usage: titlebars-app-menus <command>
 
   install    Install from this git checkout, build, and turn on. Run it from the
              repo again to update the source. Takes effect at the next login.
+  automatic on|off   Use existing GTK and Qt menus from the next login.
   status     Show what is loaded, what the next login loads, and why. Exits 1
              when the next login gets the packaged titlebars.
   ensure     Build for the installed Hyprland if there is no build for it.
@@ -31,6 +32,8 @@ hyprland=${TITLEBARS_HYPRLAND:-/usr/bin/Hyprland}
 pacman_db=${TITLEBARS_PACMAN_DB:-/var/lib/pacman}
 config=$HOME/.config/hypr/hyprland.lua
 units=$HOME/.config/systemd/user
+menu_env=$HOME/.config/uwsm/env.d/60-titlebar-menus
+menu_source=$root/source/app-menus/uwsm-env
 command_link=$HOME/.local/bin/titlebars-app-menus
 hook='pcall(dofile, os.getenv("HOME") .. "/.local/share/omarchy-titlebars-app-menus/redirect.lua") -- titlebars with app menus'
 
@@ -259,6 +262,61 @@ passed_over() {
   (($(stat -c %Y "$current") < started && $(stat -c %Y "$config") < started))
 }
 
+automatic_enabled() {
+  [[ -L $menu_env && $(readlink "$menu_env") == "$menu_source" ]]
+}
+
+# The toolkit modules and the compositor have independent ABIs. Rebuild the
+# former after toolkit updates without replacing files mapped by running apps.
+build_modules() {
+  local version work file path gtk_abi
+  gtk_abi=$(pkg-config --variable=gtk_binary_version gtk4) || return 1
+  version=$({ cat "$root/revision"; pacman -Q qt6-base gtk3 gtk4 glib2; } | sha256sum | cut -c1-16) || return 1
+  if [[ $(cat "$root/modules/revision" 2>/dev/null) == "$version" &&
+        -f $root/modules/libomarchy-gtk3.so && -f $root/modules/$gtk_abi/immodules/libomarchy-gtk4.so &&
+        -f $root/modules/generic/libomarchy-qt6.so ]]; then
+    return 0
+  fi
+  work=$(mktemp -d "$root/modules-build.XXXXXX") || return 1
+  if ! (
+    cmake -S "$root/source/clients" -B "$work" -DOMARCHY_AUTO_MENUS=ON -DCMAKE_BUILD_TYPE=Release &&
+    cmake --build "$work" --parallel 2 &&
+    mkdir -p "$root/modules" &&
+    for file in libomarchy-gtk3.so generic/libomarchy-qt6.so "$gtk_abi/immodules/libomarchy-gtk4.so"; do
+      path=$root/modules/$file
+      mkdir -p "$(dirname "$path")" && mv -f "$work/modules/$file" "$path" || exit 1
+    done &&
+    echo "$version" >"$root/modules/revision"
+  ) >"$root/modules.log" 2>&1; then
+    tail -n 20 "$root/modules.log"
+    rm -rf "$work"
+    return 1
+  fi
+  rm -rf "$work"
+}
+
+automatic() {
+  [[ -f $menu_source ]] || fail "install from this checkout first"
+  exec 9>"$root/lock"
+  flock 9
+  case ${1:-} in
+    on)
+      if [[ -e $menu_env || -L $menu_env ]]; then
+        automatic_enabled || fail "$menu_env is already in use"
+      fi
+      wait_for_pacman
+      build_modules || fail "could not build the GTK and Qt modules; see $root/modules.log"
+      mkdir -p "$(dirname "$menu_env")"
+      automatic_enabled || ln -s "$menu_source" "$menu_env"
+      ;;
+    off)
+      if automatic_enabled; then unlink "$menu_env"; fi
+      ;;
+    *) fail "use automatic on or automatic off" ;;
+  esac
+  echo "Automatic app menus: $1 from the next login."
+}
+
 ensure() {
   local pid base packaged print
   [[ -d $root/source ]] || fail "not installed; run install from the repo"
@@ -272,6 +330,10 @@ ensure() {
   print=$(fingerprint)
   [[ ! -e $root/disabled ]] || return 0
 
+  if automatic_enabled && ! build_modules; then
+    notify "Titlebars: automatic menus did not build" "Details: $root/modules.log"
+    exit 1
+  fi
   pid=$(compositor)
   prune "$pid" "$(build_id "$hyprland")"
   settle_trial "$pid"
@@ -313,6 +375,7 @@ status() {
   pid=$(compositor)
   if [[ -d $root/source ]]; then
     echo "Source:     $(<"$root/revision"), based on $(<"$root/base"); packaged is $(stock_version)"
+    if automatic_enabled; then echo "Toolkit menus: on"; else echo "Toolkit menus: off"; fi
     echo "Automatic:  login $(systemctl --user is-enabled titlebars-app-menus.service 2>/dev/null || true), pacman $(systemctl --user is-active titlebars-app-menus.path 2>/dev/null || true)"
   fi
   if [[ -n $pid ]]; then
@@ -371,6 +434,9 @@ install() {
   exec 9>"$root/lock"
   flock 9
   install_files
+  if automatic_enabled; then
+    build_modules || fail "could not update the toolkit modules; see $root/modules.log"
+  fi
   build_for_installed || fail "the build failed, so nothing was turned on; see $root/build.log"
   if ! hook_present; then
     { echo "$hook"; cat "$config"; } | replace_file "$config"
@@ -390,6 +456,7 @@ uninstall() {
   if [[ -n $pid && $(loaded_library "$pid") == "$root"/* ]]; then
     fail "the build is loaded, and removing it would swap plugins in the running session. Run 'titlebars-app-menus off', log out and in, then uninstall."
   fi
+  if automatic_enabled; then unlink "$menu_env"; fi
   systemctl --user disable --now titlebars-app-menus.path titlebars-app-menus.service || true
   rm -f "$units"/titlebars-app-menus.{service,path} "$command_link"
   systemctl --user daemon-reload
@@ -401,6 +468,9 @@ uninstall() {
 }
 
 case ${1:-} in
+  automatic)
+    automatic "${2:-}"
+    ;;
   install | ensure | status | uninstall)
     "$1"
     ;;
