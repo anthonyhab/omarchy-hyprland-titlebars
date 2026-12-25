@@ -4,6 +4,7 @@
 
 With --clients, check direct declarations and the GTK and Qt examples instead.
 Add --automatic to run examples built without the adapters and discover their menus at startup.
+Use --gangway PATH to test the Gangway shell plugin checkout with a simulated viewer.
 
 A fake app (fakemenu.py) serves a dbusmenu and registers it for a tagged
 window (tagged.c). The check reads the titles off clicks along the bar: each
@@ -21,6 +22,7 @@ the user's bus, and never sends plugin commands outside the nested compositor.
 import argparse
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -34,6 +36,7 @@ parser.add_argument('library', type=Path)
 parser.add_argument('--automatic', action='store_true', help='load toolkit modules into unlinked examples')
 parser.add_argument('--desktop', action='store_true', help='also exercise qml6, electron45 and Folio with --automatic')
 parser.add_argument('--clients', type=Path, help='exercise GTK and Qt examples from this build directory')
+parser.add_argument('--gangway', type=Path, help='exercise the Gangway TitleMenus.qml in this directory')
 parser.add_argument('--artifacts', type=Path, default=Path('/tmp/omarchy-hyprland-titlebars-menus'))
 args = parser.parse_args()
 args.library = args.library.resolve()
@@ -41,6 +44,8 @@ if args.desktop and not args.automatic:
   parser.error('--desktop requires --automatic')
 if args.automatic and not args.clients:
   parser.error('--automatic requires --clients')
+if args.gangway and args.clients:
+  parser.error('run --gangway separately from --clients')
 
 if os.environ.get('OHT_PRIVATE_BUS') != '1':
   env = dict(os.environ, OHT_PRIVATE_BUS='1')
@@ -118,13 +123,98 @@ end
     return sum(1 for e in entries() if e['call'] == 'GetLayout')
 
   def fake_menu():
-    p = subprocess.Popen([sys.executable, str(source / 'fakemenu.py'), TAG, str(menu_log)], env=env)
+    command = [sys.executable, str(source / 'fakemenu.py'), TAG, str(menu_log)]
+    if args.gangway:
+      command.append(str(start_panel()))
+    p = subprocess.Popen(command, env=env)
     children.append(p)
     return p
 
   def capture(name):
     monitor = json.loads(ctl('monitors', '-j'))[0]['name']
     subprocess.run(['grim', '-o', monitor, str(args.artifacts / f'{name}.png')], env=env, check=True)
+
+  def start_panel():
+    panel = scratch / 'panel'
+    panel.mkdir()
+    shell = Path(os.environ.get('OMARCHY_PATH', '/usr/share/omarchy')) / 'shell'
+    for directory in ['Ui', 'Commons', 'services', 'plugins']:
+      (panel / directory).symlink_to(shell / directory)
+    for file in ['TitleMenus.qml', 'GangwayModel.js']:
+      shutil.copy(args.gangway / file, panel)
+    (panel / 'shell.qml').write_text('''import QtQuick
+import Quickshell
+ShellRoot {
+  TitleMenus {
+    listening: true
+    onShownChanged: console.log("menu shown", shown)
+    onSelectedIndexChanged: console.log("selected row", selectedIndex)
+  }
+}
+''')
+    sock = scratch / 'gangway/titlebar-menus.sock'
+    sock.parent.mkdir()
+    panel_env = dict(env, HOME=str(scratch), XDG_CONFIG_HOME=str(scratch / 'config'), XDG_STATE_HOME=str(scratch / 'state'),
+                     QT_QPA_PLATFORM='wayland', OMARCHY_MENUS_DISABLE='1', QT_QPA_GENERIC_PLUGINS='')
+    with (args.artifacts / 'panel.log').open('w') as out:
+      children.append(subprocess.Popen(['qs', '-p', str(panel)], env=panel_env, stdout=out, stderr=out))
+    wait_for(sock.exists, 'the isolated Gangway shell menu')
+    ctl('eval', 'hl.config({ plugin = { hyprbars = { bar_title_enabled = false, bar_app_icon = true } } })')
+    return sock
+
+  def gangway_checks(at):
+    def pointer(x, y=-15, click=False, wait=180):
+      actions = f'move {at[0] + x} {at[1] + y}\n'
+      if click:
+        actions += 'wait 35\ndown\nwait 40\nup\n'
+      subprocess.run([str(scratch / 'pointer'), '1280', '800'], input=actions + f'wait {wait}\n',
+                     text=True, env=env, check=True, timeout=5)
+
+    def key(name):
+      subprocess.run(['wtype', '-k', name, '-s', '150'], env=env, check=True, timeout=5)
+
+    def events():
+      return [e['id'] for e in entries() if e['call'] == 'Event']
+
+    def replies():
+      return [(e['id'], e['answer']) for e in entries() if e['call'] == 'reply']
+
+    # A single click, then a sweep across three headings and back. The
+    # popup must stay mapped and only the final connection gets the action.
+    pointer(48, click=True)
+    capture('gangway-open')
+    for x in [83, 128, 83, 48]:
+      pointer(x, wait=55)
+    pointer(70, 23)
+    pointer(70, 51)
+    pointer(70, 3)  # Leave through the gap and return to the same point.
+    pointer(70, 51)
+    capture('gangway-back')
+    pointer(70, 51, click=True)
+    pointer(128)
+    assert events() == [1, 2, 3, 2, 1], entries()
+    closed = {'closed': True}
+    assert replies() == [(i, closed) for i in [1, 2, 3, 2]] + [(1, {'press': [{'index': 1, 'title': 'File 2'}]})], replies()
+    log_text = (args.artifacts / 'panel.log').read_text()
+    assert log_text.count('menu shown true') == 1 and log_text.count('selected row 1\n') >= 2, log_text
+    print('PASS: Gangway switched in place and activated the second row of the final menu', flush=True)
+
+    pointer(128, click=True)
+    key('Up')
+    capture('gangway-last')
+    key('Return')
+    assert replies()[-1] == (3, {'press': [{'index': 39, 'title': 'View 40'}]}), replies()
+    pointer(48, click=True)
+    for name in ['Down', 'Down', 'Down', 'Right', 'Return']:
+      key(name)
+    assert replies()[-1] == (1, {'press': [{'index': 3, 'title': 'File 4'}, {'index': 0, 'title': 'Child'}]}), replies()
+    for dismiss in [lambda: key('Escape'), lambda: pointer(48, click=True), lambda: pointer(400, 150, click=True)]:
+      before = len(events())
+      pointer(48, click=True)
+      dismiss()
+      pointer(83)
+      assert len(events()) == len(replies()) == before + 1 and replies()[-1] == (1, closed), entries()
+    print('PASS: Gangway keyboard wrap, submenu, Escape, title toggle and outside click', flush=True)
 
   def toolkit_checks():
     def click(x, y):
@@ -298,10 +388,10 @@ end
 
       check_theme('latte', 'eff1f5', '4c4f69', 'dce0e8', '1e66f5')
       check_theme('vantablack', '000000', 'ffffff', '1a1a1a', '8d8d8d')
-      click(x + 39, y - 15)
+      click(x + 47, y - 15)
       # Switch to Edit and back with the pointer, then verify the panel
       # has a single border and a clear gap even with outer gaps disabled.
-      for offset, name in [(92, 'folio-edit'), (39, 'folio-popup')]:
+      for offset, name in [(100, 'folio-edit'), (47, 'folio-popup')]:
         subprocess.run([str(scratch / 'pointer'), '1280', '800'], input=f'move {x + offset} {y - 15}\nwait 250\n',
                        text=True, env=env, check=True, timeout=5)
         capture(name)
@@ -380,6 +470,9 @@ end
     capture('menus')
 
     at = json.loads(ctl('clients', '-j'))[0]['at']
+    if args.gangway:
+      gangway_checks(at)
+      sys.exit(0)
     raw = sweep()
     print('window before', at, 'after', json.loads(ctl('clients', '-j'))[0]['at'], [(e['id'], e['data']) for e in raw], flush=True)
     clicked = runs(raw)
@@ -429,9 +522,8 @@ end
     capture('icon')
     clicked = runs(sweep())
     ids = [e['id'] for e in clicked]
-    # The icon is 18 wide in a 30 pixel bar, after 10 of padding, and the bar
-    # starts over the window's 2 pixel border.
-    assert ids == [1, 2, 3, 5] and clicked[0]['data'][0] >= 26, f'beside an icon, clicked {clicked}'
+    # Padding + icon + gap, less the window border under the bar.
+    assert ids == [1, 2, 3, 5] and clicked[0]['data'][0] == 10 + 18 + 8 - 2, f'beside an icon, clicked {clicked}'
     print(f"PASS: beside an icon the menu starts after it, at x {clicked[0]['data'][0]}", flush=True)
   except AssertionError:
     for t in trace:
