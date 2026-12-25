@@ -1085,12 +1085,13 @@ void COmarchyFloatingHyprBar::renderPass(Render::CRenderContext &ctx, PHLMONITOR
       buttonSizes += b.size + BARBUTTONPADDING;
 
     float start = BARPADDING + (BUTTONSRIGHT ? 0 : buttonSizes);
-    // A menu title has padding of its own, so it needs less room after the
-    // icon than a plain title does.
+    // Leave space before the first hit box so its highlight clears the icon.
     if (SHOWTITLE)
-      start += (m_pTextTex->m_size.x + (ICONTEX ? std::round(iconSpace() * SCALE) : 0.F)) / SCALE + 8;
+      start += (m_pTextTex->m_size.x + (ICONTEX ? std::round(iconSpace() * SCALE) : 0.F)) / SCALE;
     else if (ICONTEX)
       start += iconSize();
+    if (SHOWTITLE || ICONTEX)
+      start += 8;
     renderMenus(ctx, textBox, SCALE, ink, start, DECOBOX.w - BARPADDING - (BUTTONSRIGHT ? buttonSizes : 0));
   } else if (!m_menuLabels.empty()) {
     for (auto &label : m_menuLabels)

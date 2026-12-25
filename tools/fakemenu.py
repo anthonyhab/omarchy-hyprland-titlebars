@@ -10,7 +10,9 @@ renames its menus (LayoutUpdated); on SIGTERM it exits.
 
 import json
 import signal
+import socket
 import sys
+import threading
 
 import gi
 
@@ -48,6 +50,24 @@ def layout():
   return GLib.Variant('(u(ia{sv}av))', (state['revision'], (0, {}, children)))
 
 
+def gangway_menu(path, item, xy):
+  """Like gangway-view, leave each title's connection open until the shell answers."""
+  title = state['labels'][item - 1].replace('_', '')
+  rows = [{'title': f'{title} {n}', 'shortcut': 'Ctrl+N'} for n in range(1, 41 if item == 3 else 8)]
+  rows[2]['enabled'] = False
+  rows[3]['children'] = [{'title': 'Child'}]
+  menu = dict(title=title, tag=TAG, x=xy[0], y=xy[1], items=rows)
+  client = socket.socket(socket.AF_UNIX)
+  client.connect(path)
+  client.sendall((json.dumps({'open': menu}) + '\n').encode())
+
+  def receive():
+    with client, client.makefile() as reply:
+      log(call='reply', id=item, answer=json.loads(reply.readline()))
+
+  threading.Thread(target=receive, daemon=True).start()
+
+
 def on_call(conn, sender, path, iface, method, params, invocation):
   if method == 'GetLayout':
     log(call='GetLayout', args=params.unpack()[:2])
@@ -55,6 +75,8 @@ def on_call(conn, sender, path, iface, method, params, invocation):
   elif method == 'Event':
     item, event, data, _ = params.unpack()
     log(call='Event', id=item, event=event, data=list(data) if isinstance(data, tuple) else data)
+    if len(sys.argv) == 4:
+      gangway_menu(sys.argv[3], item, data)
     invocation.return_value(None)
   elif method == 'AboutToShow':
     invocation.return_value(GLib.Variant('(b)', (False,)))
