@@ -4,6 +4,7 @@
 #include <QGenericPlugin>
 #include <QGuiApplication>
 #include <QMainWindow>
+#include <QWindow>
 
 // Qt loads generic plugins while constructing the application, before any
 // widgets exist. Observe only the standard menu row of a top-level window.
@@ -14,6 +15,10 @@ public:
   bool eventFilter(QObject *object, QEvent *event) override {
     if (event->type() != QEvent::Show)
       return false;
+    if (auto window = qobject_cast<QWindow *>(object)) {
+      Omarchy::attachQuickMenuBar(window);
+      return false;
+    }
     auto bar = qobject_cast<QMenuBar *>(object);
     if (!bar || bar->isNativeMenuBar() || bar->cornerWidget(Qt::TopLeftCorner) || bar->cornerWidget(Qt::TopRightCorner))
       return false;

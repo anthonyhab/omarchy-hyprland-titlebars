@@ -1,0 +1,16 @@
+[Unit]
+Description=Omarchy shortcut menus for Folio and Electron
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionPathIsSymbolicLink=%h/.config/uwsm/env.d/60-titlebar-menus
+ConditionPathExists=!%h/.local/share/omarchy-titlebars-app-menus/disabled
+
+[Service]
+Type=dbus
+BusName=org.omarchy.Titlebars.Shortcuts
+ExecStart=/usr/bin/python3 %h/.local/share/omarchy-titlebars-app-menus/source/app-menus/shortcuts.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

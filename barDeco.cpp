@@ -13,6 +13,7 @@
 #include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/config/ConfigManager.hpp>
+#include <hyprland/src/config/shared/complex/ComplexDataTypes.hpp>
 #include <hyprland/src/config/shared/animation/AnimationTree.hpp>
 #include <hyprland/src/config/shared/parserUtils/ParserUtils.hpp>
 #include <hyprland/src/config/supplementary/executor/Executor.hpp>
@@ -31,6 +32,7 @@
 #include "appName.hpp"
 #include "decorationMode.hpp"
 #include "menus.hpp"
+#include "theme.hpp"
 #include <hyprgraphics/image/Image.hpp>
 
 #include <algorithm>
@@ -39,6 +41,22 @@
 using namespace Render::GL;
 
 static CHyprColor configColor(Config::INTEGER color) { return CHyprColor{static_cast<uint64_t>(color)}; }
+
+static Config::INTEGER themeBackground(Config::INTEGER color) {
+  const auto &style = OmarchyTitlebarTheme::current();
+  return style && color == style->stockBar ? style->background : color;
+}
+
+static CHyprColor themeText(CHyprColor color) {
+  const auto &style = OmarchyTitlebarTheme::current();
+  return style && color == configColor(style->stockText) ? configColor(style->foreground) : color;
+}
+
+static int themeSize() {
+  const auto &style = OmarchyTitlebarTheme::current();
+  const auto size = g_pOmarchyFloatingGlobalState->config.barTextSize->value();
+  return style && size == 12 ? style->textSize : size;
+}
 
 static std::string windowCommand(std::string command, const PHLWINDOW &window) {
   // Resolve the decoration owner synchronously. An asynchronously spawned
@@ -69,7 +87,7 @@ COmarchyFloatingHyprBar::COmarchyFloatingHyprBar(PHLWINDOW pWindow) : IHyprWindo
   m_pTouchMoveCallback = Event::bus()->m_events.input.touch.motion.listen([&](ITouch::SMotionEvent e, Event::SCallbackInfo &info) { onTouchMove(info, e); });
   m_pMouseMoveCallback = Event::bus()->m_events.input.mouse.move.listen([&](Vector2D c, Event::SCallbackInfo &info) { onMouseMove(c); });
 
-  Animation::mgr()->createAnimation(configColor(g_pOmarchyFloatingGlobalState->config.barColor->value()), m_cRealBarColor,
+  Animation::mgr()->createAnimation(configColor(themeBackground(g_pOmarchyFloatingGlobalState->config.barColor->value())), m_cRealBarColor,
                                     Config::animationTree()->getAnimationPropertyConfig("border"), pWindow, AVARDAMAGE_NONE);
   m_cRealBarColor->setUpdateCallback([&](auto) { damageEntire(); });
 }
@@ -516,7 +534,7 @@ bool COmarchyFloatingHyprBar::doButtonPress(Config::INTEGER barPadding, Config::
 
 void COmarchyFloatingHyprBar::renderBarTitle(const Vector2D &bufferSize, const float scale) {
   const auto COLORVAL = g_pOmarchyFloatingGlobalState->config.textColor->value();
-  const auto SIZE = g_pOmarchyFloatingGlobalState->config.barTextSize->value();
+  const auto SIZE = themeSize();
   const auto WEIGHT = g_pOmarchyFloatingGlobalState->config.barTextWeight->value();
   const auto FONT = g_pOmarchyFloatingGlobalState->config.barTextFont->value();
   const auto ALIGN = g_pOmarchyFloatingGlobalState->config.barTextAlign->value();
@@ -541,7 +559,7 @@ void COmarchyFloatingHyprBar::renderBarTitle(const Vector2D &bufferSize, const f
     return;
   }
 
-  const CHyprColor COLOR = m_bForcedTitleColor.value_or(configColor(COLORVAL));
+  const CHyprColor COLOR = m_bForcedTitleColor.value_or(themeText(configColor(COLORVAL)));
   m_pTextTex = g_pHyprRenderer->renderText(m_szLastTitle, COLOR, scaledSize, false, FONT, maxWidth, WEIGHT.m_value);
 }
 
@@ -729,8 +747,9 @@ void COmarchyFloatingHyprBar::renderBarButtons(Render::CRenderContext &ctx, CBox
 
     // A hovered button lifts its face in its own icon color, which follows any theme.
     if (i < 32 && (m_iButtonHoverState & (1u << i))) {
-      auto hover = button.userfg ? button.fgcol : (button.bgcol.r + button.bgcol.g + button.bgcol.b < 1) ? CHyprColor(0xFFFFFFFF) : CHyprColor(0xFF000000);
-      hover.a = 0.18 * a;
+      auto hover = button.userfg ? themeText(button.fgcol) : (button.bgcol.r + button.bgcol.g + button.bgcol.b < 1) ? CHyprColor(0xFFFFFFFF) : CHyprColor(0xFF000000);
+      const auto &style = OmarchyTitlebarTheme::current();
+      hover.a = (style ? style->hover : 0.18F) * a;
       g_pHyprOpenGL->renderRect(ctx, buttonBox, hover, {.round = rounding});
     }
 
@@ -768,7 +787,7 @@ void COmarchyFloatingHyprBar::renderBarButtonsText(Render::CRenderContext &ctx, 
     auto &iconTex = button.iconTex[static_cast<int>(std::round(scale * 100))];
     if ((!iconTex || iconTex->m_texID == 0) && (!button.icon.empty() || !button.shape.empty())) {
       // render icon
-      auto fgcol = button.userfg ? button.fgcol : (button.bgcol.r + button.bgcol.g + button.bgcol.b < 1) ? CHyprColor(0xFFFFFFFF) : CHyprColor(0xFF000000);
+      auto fgcol = button.userfg ? themeText(button.fgcol) : (button.bgcol.r + button.bgcol.g + button.bgcol.b < 1) ? CHyprColor(0xFFFFFFFF) : CHyprColor(0xFF000000);
 
       iconTex = drawButtonShape(button.shape, fgcol, button.size, scale);
       const int iconFontSize = static_cast<int>(std::round(button.size * 0.62 * scale));
@@ -838,21 +857,17 @@ void COmarchyFloatingHyprBar::renderPass(Render::CRenderContext &ctx, PHLMONITOR
     return;
 
   static auto PENABLEBLURGLOBAL = CConfigValue<Config::BOOL>("decoration:blur:enabled");
-  const auto BARCOLOR = g_pOmarchyFloatingGlobalState->config.barColor->value();
+  const auto BARCOLOR = themeBackground(g_pOmarchyFloatingGlobalState->config.barColor->value());
   const auto HEIGHT = g_pOmarchyFloatingGlobalState->config.barHeight->value();
   const auto PRECEDENCE = g_pOmarchyFloatingGlobalState->config.barPrecedenceOverBorder->value();
   const auto ALIGNBUTTONS = g_pOmarchyFloatingGlobalState->config.barButtonsAlignment->value();
   const auto ENABLETITLE = g_pOmarchyFloatingGlobalState->config.barTitleEnabled->value();
   const auto ENABLEBLUR = g_pOmarchyFloatingGlobalState->config.barBlur->value();
-  const auto INACTIVECOLOR = g_pOmarchyFloatingGlobalState->config.inactiveButtonColor->value();
-
-  if (INACTIVECOLOR > 0) {
-    bool currentWindowFocus = PWINDOW == Desktop::focusState()->window();
-    m_bWindowHasFocus = currentWindowFocus;
-  }
+  m_bWindowHasFocus = PWINDOW == Desktop::focusState()->window();
+  const float ink = OmarchyTitlebarTheme::current() && !m_bWindowHasFocus ? 0.65F * a : a;
 
   const auto INACTIVEBAR = g_pOmarchyFloatingGlobalState->config.inactiveBarColor->value();
-  const auto baseColor = PWINDOW != Desktop::focusState()->window() && INACTIVEBAR != 0 ? INACTIVEBAR : BARCOLOR;
+  const auto baseColor = !m_bWindowHasFocus && INACTIVEBAR != 0 ? INACTIVEBAR : BARCOLOR;
   const CHyprColor DEST_COLOR = m_bForcedBarColor.value_or(configColor(baseColor));
   if (DEST_COLOR != m_cRealBarColor->goal())
     *m_cRealBarColor = DEST_COLOR;
@@ -1047,7 +1062,7 @@ void COmarchyFloatingHyprBar::renderPass(Render::CRenderContext &ctx, PHLMONITOR
       const auto availableWidth = BARBUF.x - scaledBarPadding * 2 - scaledButtonsSize - (ALIGN != "left" ? scaledButtonsSize : 0);
       if (availableWidth >= scaledIconSize) {
         CBox iconBox = {textBox.x + groupOffset, textBox.y + std::round((BARBUF.y - scaledIconSize) / 2.0), scaledIconSize, scaledIconSize};
-        g_pHyprOpenGL->renderTexture(ctx, ICONTEX, iconBox, {.a = a});
+        g_pHyprOpenGL->renderTexture(ctx, ICONTEX, iconBox, {.a = ink});
       }
     }
 
@@ -1055,7 +1070,7 @@ void COmarchyFloatingHyprBar::renderPass(Render::CRenderContext &ctx, PHLMONITOR
       const auto xOffset = groupOffset + scaledIconSpace;
       const auto yOffset = std::round((BARBUF.y - m_pTextTex->m_size.y) / 2.0);
       CBox titleBox = {textBox.x + xOffset, textBox.y + yOffset, m_pTextTex->m_size.x, m_pTextTex->m_size.y};
-      g_pHyprOpenGL->renderTexture(ctx, m_pTextTex, titleBox, {.a = a});
+      g_pHyprOpenGL->renderTexture(ctx, m_pTextTex, titleBox, {.a = ink});
     }
   }
 
@@ -1076,7 +1091,7 @@ void COmarchyFloatingHyprBar::renderPass(Render::CRenderContext &ctx, PHLMONITOR
       start += (m_pTextTex->m_size.x + (ICONTEX ? std::round(iconSpace() * SCALE) : 0.F)) / SCALE + 8;
     else if (ICONTEX)
       start += iconSize();
-    renderMenus(ctx, textBox, SCALE, a, start, DECOBOX.w - BARPADDING - (BUTTONSRIGHT ? buttonSizes : 0));
+    renderMenus(ctx, textBox, SCALE, ink, start, DECOBOX.w - BARPADDING - (BUTTONSRIGHT ? buttonSizes : 0));
   } else if (!m_menuLabels.empty()) {
     for (auto &label : m_menuLabels)
       label.w = 0;
@@ -1087,7 +1102,7 @@ void COmarchyFloatingHyprBar::renderPass(Render::CRenderContext &ctx, PHLMONITOR
 
   g_pHyprOpenGL->scissor(ctx, nullptr);
 
-  renderBarButtonsText(ctx, &textBox, pMonitor->m_scale, a);
+  renderBarButtonsText(ctx, &textBox, pMonitor->m_scale, ink);
 
   m_bWindowSizeChanged = false;
   m_bTitleColorChanged = false;
@@ -1113,6 +1128,8 @@ void COmarchyFloatingHyprBar::updateWindow(PHLWINDOW pWindow) {
 
 void COmarchyFloatingHyprBar::onConfigReloaded() {
   m_bTitleColorChanged = true;
+  for (auto &label : m_menuLabels)
+    label.tex.clear();
   m_pTextTex = nullptr;
   m_titleTexByScale.clear();
   m_iconTexByScale.clear();
@@ -1286,7 +1303,35 @@ void COmarchyFloatingHyprBar::openMenu(int index) {
   const auto WORKSPACEOFFSET = PWORKSPACE && !(PWINDOW->m_state & Desktop::View::WINDOW_STATE_PINNED) ? PWORKSPACE->m_renderOffset->value() : Vector2D();
   const auto content = PWINDOW->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) + WORKSPACEOFFSET;
   const auto x = static_cast<int32_t>(std::round(assignedBoxGlobal().x + label.x - content.x));
-  OmarchyFloatingMenus::click(PWINDOW, menuTag(), label.id, x, 0);
+  const auto tag = menuTag();
+  const bool shortcut = OmarchyFloatingMenus::shortcutMenu(PWINDOW, tag);
+  // Follow the shell's half-gap, keeping a small inset even in a gapless
+  // workspace so two strokes never meet. Tagged clients place themselves.
+  int32_t gap = 0;
+  if (shortcut || (OmarchyTitlebarTheme::current() && OmarchyFloatingMenus::declared(PWINDOW))) {
+    gap = 6;
+    static auto gaps = CConfigValue<Config::IComplexConfigValue>("general:gaps_out");
+    if (auto css = gaps.good() ? dynamic_cast<Config::CCssGapData *>(gaps.ptr()) : nullptr)
+      gap = std::clamp<int32_t>(std::round(css->m_top / 2.0), 6, 64);
+  }
+  // Give the shortcut panel the exact label edges for pointer and arrow
+  // navigation, including the icon offset and fractional monitor scale.
+  std::vector<int32_t> edges;
+  if (shortcut) {
+    const auto origin = assignedBoxGlobal().x - content.x;
+    for (const auto &item : m_menuLabels) {
+      if (item.w <= 0)
+        break;
+      if (edges.empty())
+        edges.push_back(std::round(origin + item.x));
+      edges.push_back(std::round(origin + item.x + item.w));
+    }
+  }
+  OmarchyFloatingMenus::click(PWINDOW, tag, label.id, x, gap, edges, g_pOmarchyFloatingGlobalState->config.barHeight->value());
+  // The shortcut layer handles dismissal itself and never takes a popup
+  // grab. Tracking it here would reopen menus on hover after dismissal.
+  if (shortcut)
+    return;
   if (m_iMenuOpen < 0)
     m_bMenuGrabbed = false; // a fresh menu, not one switched in its popup
   m_iMenuOpen = label.id;
@@ -1350,10 +1395,10 @@ void COmarchyFloatingHyprBar::renderMenus(Render::CRenderContext &ctx, const CBo
   if (m_menuLabels.empty())
     return;
 
-  const auto SIZE = g_pOmarchyFloatingGlobalState->config.barTextSize->value();
+  const auto SIZE = themeSize();
   const auto WEIGHT = g_pOmarchyFloatingGlobalState->config.barTextWeight->value();
   const auto FONT = g_pOmarchyFloatingGlobalState->config.barTextFont->value();
-  const CHyprColor COLOR = m_bForcedTitleColor.value_or(configColor(g_pOmarchyFloatingGlobalState->config.textColor->value()));
+  const CHyprColor COLOR = m_bForcedTitleColor.value_or(themeText(configColor(g_pOmarchyFloatingGlobalState->config.textColor->value())));
   constexpr float PAD = 8; // each side of a title, inside its hover box
   // A hovered title lifts as a hovered button does: the buttons' height and
   // rounding, in the title's color.
@@ -1371,6 +1416,7 @@ void COmarchyFloatingHyprBar::renderMenus(Render::CRenderContext &ctx, const CBo
     l.w = 0;
   const auto window = getOwner();
   const bool native = OmarchyFloatingMenus::declared(window);
+  const bool appTitle = !native && !OmarchyFloatingMenus::shortcutMenu(window, menuTag());
   float x = startX;
   for (size_t i = 0; i < m_menuLabels.size(); ++i) {
     auto &l = m_menuLabels[i];
@@ -1379,7 +1425,7 @@ void COmarchyFloatingHyprBar::renderMenus(Render::CRenderContext &ctx, const CBo
     auto &tex = l.tex[key];
     if (!tex || tex->m_texID == 0)
       // The legacy first item names the app. Toolkit bars usually begin with File.
-      tex = g_pHyprRenderer->renderText(l.label, COLOR, static_cast<int>(std::round(SIZE * scale)), false, FONT, 0, i == 0 && !native ? 700 : WEIGHT.m_value);
+      tex = g_pHyprRenderer->renderText(l.label, COLOR, static_cast<int>(std::round(SIZE * scale)), false, FONT, 0, i == 0 && appTitle ? 700 : WEIGHT.m_value);
     if (!tex || tex->m_texID == 0)
       continue;
     const float w = tex->m_size.x / scale + 2 * PAD;
@@ -1410,7 +1456,8 @@ void COmarchyFloatingHyprBar::renderMenus(Render::CRenderContext &ctx, const CBo
     const bool OPEN = l.id == m_iMenuOpen && g_pSeatManager->m_seatGrab;
     if ((static_cast<int>(i) == m_iMenuHover || OPEN) && l.enabled) {
       auto hover = COLOR;
-      hover.a = 0.18 * a;
+      const auto &style = OmarchyTitlebarTheme::current();
+      hover.a = (style ? (OPEN ? style->selected : style->hover) : 0.18F) * a;
       CBox box = {barBox.x + l.x * scale, barBox.y + (barBox.h - HOVERH * scale) / 2.0, l.w * scale, HOVERH * scale};
       g_pHyprOpenGL->renderRect(ctx, box.round(), hover, {.round = rounding});
     }

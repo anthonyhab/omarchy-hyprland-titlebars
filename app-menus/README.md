@@ -11,7 +11,7 @@ app-menus/titlebars-app-menus install     # also updates to the checkout's commi
 titlebars-app-menus status                # what is loaded, and what the next login loads
 ```
 
-`install` builds, adds the line to `~/.config/hypr/hyprland.lua` and turns on two user units. It never changes the titlebars of a running session: they load at the next login.
+`install` builds, adds the line to `~/.config/hypr/hyprland.lua` and enables the build, package watcher and shortcut menu user units. It never changes the titlebars of a running session: they load at the next login.
 
 To go back:
 
@@ -22,11 +22,13 @@ titlebars-app-menus uninstall             # after that login: removes everything
 
 If a build ever keeps a session from starting, the next login gets the packaged titlebars by itself. From a text console, `~/.local/bin/titlebars-app-menus off` does the same.
 
-It needs `cmake`, a C++ compiler and `sdbus-cpp`, which `hyprland` already depends on.
+It needs `cmake`, a C++ compiler, `tomlplusplus` and `sdbus-cpp`.
 
 ## Automatic menus
 
 Run `titlebars-app-menus automatic on` after installation to enable [menu discovery in existing apps](../README.md#automatic-menus-for-existing-apps). This builds the GTK 3, GTK 4 and Qt 6 modules under your home directory and links `~/.config/uwsm/env.d/60-titlebar-menus` to the session settings. You need the development files for `gtk3`, `gtk4`, and `qt6-base`, including Qt's private GUI headers. The existing update service rebuilds the modules when those packages or the source change.
+
+The `titlebars-shortcuts.service` user service starts at graphical login when automatic menus are enabled. It uses `python-gobject` and `gtk4-layer-shell` for themed Folio and Electron shortcut menus. It checks the window process for Electron packaging and the opt-out flag and sends shortcuts through Hyprland. `titlebars-app-menus status` reports whether this service is running.
 
 The setting takes effect at the next login. `titlebars-app-menus automatic off` removes that link for the next login and leaves direct app integrations available. `titlebars-app-menus off` also skips the modules while the titlebar plugin is disabled.
 

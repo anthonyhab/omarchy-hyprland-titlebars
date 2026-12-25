@@ -31,7 +31,7 @@ jobs:
           fi
           sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
           sed -i "/^\[core\]/i [omarchy]\nSigLevel = Optional TrustAll\nServer = https://pkgs.omarchy.org/edge/\$arch\n" /etc/pacman.conf
-          pacman -Syu --noconfirm --needed git base-devel cmake ninja pkgconf hyprland
+          pacman -Syu --noconfirm --needed git base-devel cmake ninja pkgconf hyprland tomlplusplus
 
       - uses: actions/checkout@v7.0.1
         with:

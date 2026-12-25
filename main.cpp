@@ -24,6 +24,7 @@
 #include "barDeco.hpp"
 #include "globals.hpp"
 #include "menus.hpp"
+#include "theme.hpp"
 #include <hyprland/src/pointer/cursor/CursorShapeOverrideController.hpp>
 
 extern "C" {
@@ -66,6 +67,7 @@ static void onConfigReloaded() {
   if (Config::mgr() && !Config::mgr()->configVerifPassed() && !g_pOmarchyFloatingGlobalState->buttonsTouched && g_pOmarchyFloatingGlobalState->buttons.empty())
     g_pOmarchyFloatingGlobalState->buttons = std::move(g_pOmarchyFloatingGlobalState->prevButtons);
   g_pOmarchyFloatingGlobalState->prevButtons.clear();
+  OmarchyTitlebarTheme::reload(g_pOmarchyFloatingGlobalState->config.workspaceTag->value() == "omarchy-titlebar");
   g_pOmarchyFloatingGlobalState->buttonsTouched = false;
 
   for (auto &b : g_pOmarchyFloatingGlobalState->bars) {
