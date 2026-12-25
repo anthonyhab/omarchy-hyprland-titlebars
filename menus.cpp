@@ -24,6 +24,7 @@ namespace {
 constexpr const char *NAME = "org.omarchy.Titlebars";
 constexpr const char *PATH = "/org/omarchy/Titlebars";
 constexpr const char *REGISTRAR = "org.omarchy.Titlebars.AppMenu1";
+constexpr const char *SHORTCUTS = "org.omarchy.Titlebars.Shortcuts";
 constexpr const char *DBUSMENU = "com.canonical.dbusmenu";
 // A client registering more windows than this is broken, not busy.
 constexpr size_t MAX_WINDOWS = 1024;
@@ -55,10 +56,19 @@ struct SDeclared {
   bool presented = false;
 };
 
+struct SShortcutMenu {
+  std::vector<SItem> items;
+  CHyprSignalListener destroy;
+  uint64_t serial = 0;
+};
+
 struct SState {
   std::unique_ptr<sdbus::IConnection> bus;
   std::unique_ptr<sdbus::IObject> registrar;
   std::unique_ptr<sdbus::IProxy> daemon;
+  std::unique_ptr<sdbus::IProxy> shortcuts;
+  std::map<const Window *, SShortcutMenu> fallback;
+  bool ownerChanged = false;
   sdbus::Slot owners;
   wl_event_source *busSource = nullptr;
   wl_event_source *wakeSource = nullptr;
@@ -95,6 +105,9 @@ void fail(const std::string &why) {
   std::vector<const Window *> windows;
   if (g_state)
     for (auto &[window, _] : g_state->declared)
+      windows.push_back(window);
+  if (g_state)
+    for (auto &[window, _] : g_state->fallback)
       windows.push_back(window);
   stop();
   if (changed) {
@@ -338,9 +351,59 @@ void declareMenu(sdbus::Result<> &&result, std::string handle, Declaration items
       });
 }
 
+// The optional desktop service identifies shortcut-only apps off the
+// compositor thread. Never let it replace an app-owned menu.
+void shortcutsOwner(const std::string &owner) {
+  g_state->ownerChanged = true;
+  g_state->fallback.clear();
+  g_state->shortcuts.reset();
+  if (!owner.empty())
+    g_state->shortcuts = sdbus::createProxy(*g_state->bus, sdbus::ServiceName{owner}, sdbus::ObjectPath{PATH});
+  for (const auto &window : Desktop::windowState()->windows())
+    if (validMapped(window))
+      g_state->changed({}, window.get());
+}
+
+const std::vector<SItem> &lookupShortcuts(const PHLWINDOW &window) {
+  const auto key = window.get();
+  if (!key || !g_state->shortcuts)
+    return NO_ITEMS;
+  if (auto it = g_state->fallback.find(key); it != g_state->fallback.end())
+    return it->second.items;
+  if (g_state->fallback.size() >= MAX_WINDOWS)
+    return NO_ITEMS;
+  auto &menu = g_state->fallback[key];
+  menu.serial = ++g_state->serials;
+  menu.destroy = window->m_events.destroy.listen([key] {
+    if (g_state)
+      g_state->fallback.erase(key);
+  });
+  try {
+    g_state->shortcuts->callMethodAsync("GetMenu")
+        .onInterface(SHORTCUTS)
+        .withArguments(int32_t(window->backend().pid()), window->metadata().appID())
+        .uponReplyInvoke([key, serial = menu.serial](std::optional<sdbus::Error> error, std::vector<std::string> labels) {
+          if (!g_state || error || labels.empty() || labels.size() > MAX_ITEMS)
+            return;
+          auto it = g_state->fallback.find(key);
+          if (it == g_state->fallback.end() || it->second.serial != serial)
+            return;
+          for (auto &label : labels)
+            it->second.items.push_back({int32_t(it->second.items.size()), clip(label), true});
+          g_state->changed({}, key);
+        });
+    wl_event_source_timer_update(g_state->timer, 1);
+  } catch (const std::exception &e) {
+    LOG(Log::WARN, "[hyprbars] shortcut menu lookup failed: {}", e.what());
+  }
+  return NO_ITEMS;
+}
+
 void onOwnerChanged(sdbus::Message message) {
   std::string name, before, after;
   message >> name >> before >> after;
+  if (g_state && name == SHORTCUTS)
+    shortcutsOwner(after);
   if (!after.empty() || !g_state)
     return;
   for (auto it = g_state->declared.begin(); it != g_state->declared.end();) {
@@ -390,8 +453,15 @@ void start(Changed changed) {
     state.owners = state.bus->addMatchAsync("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
                                             onOwnerChanged, [](sdbus::Message) {}, sdbus::return_slot);
 
-    // Owning the name is asked for, not waited on: 4 is DBUS_NAME_FLAG_DO_NOT_QUEUE.
     state.daemon = sdbus::createProxy(*state.bus, sdbus::ServiceName{"org.freedesktop.DBus"}, sdbus::ObjectPath{"/org/freedesktop/DBus"});
+    state.daemon->callMethodAsync("GetNameOwner")
+        .onInterface("org.freedesktop.DBus")
+        .withArguments(std::string{SHORTCUTS})
+        .uponReplyInvoke([](std::optional<sdbus::Error> error, std::string owner) {
+          if (g_state && !error && !g_state->ownerChanged)
+            shortcutsOwner(owner);
+        });
+    // Request the name asynchronously with DBUS_NAME_FLAG_DO_NOT_QUEUE.
     state.daemon->callMethodAsync("RequestName")
         .onInterface("org.freedesktop.DBus")
         .withArguments(std::string{NAME}, uint32_t{4})
@@ -423,6 +493,8 @@ void stop() {
       wl_event_source_remove(source);
   // Proxies and slots before the connection they live on.
   state->menus.clear();
+  state->fallback.clear();
+  state->shortcuts.reset();
   state->owners = {};
   state->daemon.reset();
   state->registrar.reset();
@@ -435,11 +507,15 @@ const std::vector<SItem> &items(const PHLWINDOW &window, const std::string &tag)
   if (auto it = g_state->declared.find(window.get()); it != g_state->declared.end())
     return it->second.items;
   const auto it = g_state->menus.find(tag);
-  return it == g_state->menus.end() ? NO_ITEMS : it->second.items;
+  return it == g_state->menus.end() ? lookupShortcuts(window) : it->second.items;
 }
 
 bool declared(const PHLWINDOW &window) {
   return g_state && g_state->declared.contains(window.get());
+}
+
+bool shortcutMenu(const PHLWINDOW &window, const std::string &tag) {
+  return g_state && !declared(window) && !g_state->menus.contains(tag) && g_state->fallback.contains(window.get());
 }
 
 void presented(const PHLWINDOW &window, bool complete) {
@@ -449,7 +525,8 @@ void presented(const PHLWINDOW &window, bool complete) {
     notifyPresented(it->second, complete);
 }
 
-void click(const PHLWINDOW &window, const std::string &tag, int32_t id, int32_t x, int32_t y) {
+void click(const PHLWINDOW &window, const std::string &tag, int32_t id, int32_t x, int32_t y,
+           const std::vector<int32_t> &edges, int32_t height) {
   if (!g_state)
     return;
   if (auto it = g_state->declared.find(window.get()); it != g_state->declared.end()) {
@@ -467,7 +544,20 @@ void click(const PHLWINDOW &window, const std::string &tag, int32_t id, int32_t 
   }
   const auto it = g_state->menus.find(tag);
   if (it == g_state->menus.end()) {
-    LOG(Log::INFO, "[hyprbars] menus: click on {} item {}: no menu registered", tag, id);
+    if (!window || !g_state->shortcuts || !g_state->fallback.contains(window.get()))
+      return;
+    try {
+      g_state->shortcuts->callMethodAsync("Popup")
+          .onInterface(SHORTCUTS)
+          .withArguments(std::format("0x{:x}", reinterpret_cast<uintptr_t>(window.get())), int32_t(window->backend().pid()), id, y, edges, height)
+          .uponReplyInvoke([](std::optional<sdbus::Error> error) {
+            if (error)
+              LOG(Log::WARN, "[hyprbars] shortcut popup failed: {}", error->getMessage());
+          });
+      pump();
+    } catch (const std::exception &e) {
+      LOG(Log::WARN, "[hyprbars] shortcut popup unavailable: {}", e.what());
+    }
     return;
   }
   LOG(Log::INFO, "[hyprbars] menus: click on {} item {} at {},{} to {}", tag, id, x, y, it->second.service);

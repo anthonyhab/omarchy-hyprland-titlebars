@@ -376,6 +376,7 @@ status() {
   if [[ -d $root/source ]]; then
     echo "Source:     $(<"$root/revision"), based on $(<"$root/base"); packaged is $(stock_version)"
     if automatic_enabled; then echo "Toolkit menus: on"; else echo "Toolkit menus: off"; fi
+    echo "Shortcuts:  $(systemctl --user is-active titlebars-shortcuts.service 2>/dev/null || true)"
     echo "Automatic:  login $(systemctl --user is-enabled titlebars-app-menus.service 2>/dev/null || true), pacman $(systemctl --user is-active titlebars-app-menus.path 2>/dev/null || true)"
   fi
   if [[ -n $pid ]]; then
@@ -425,7 +426,7 @@ install_files() {
     cp "$root/source/app-menus/$file" "$root/$file.new"
     mv -f "$root/$file.new" "$root/$file"
   done
-  cp "$root/source/app-menus/titlebars-app-menus".{service,path} "$units/"
+  cp "$root/source/app-menus/titlebars-app-menus".{service,path} "$root/source/app-menus/titlebars-shortcuts.service" "$units/"
   ln -sfn "$root/titlebars-app-menus" "$command_link"
 }
 
@@ -445,7 +446,7 @@ install() {
   # Or the units' first run waits for this one.
   exec 9>&-
   systemctl --user daemon-reload
-  systemctl --user enable titlebars-app-menus.service
+  systemctl --user enable titlebars-app-menus.service titlebars-shortcuts.service
   systemctl --user enable --now titlebars-app-menus.path
   status
 }
@@ -457,8 +458,8 @@ uninstall() {
     fail "the build is loaded, and removing it would swap plugins in the running session. Run 'titlebars-app-menus off', log out and in, then uninstall."
   fi
   if automatic_enabled; then unlink "$menu_env"; fi
-  systemctl --user disable --now titlebars-app-menus.path titlebars-app-menus.service || true
-  rm -f "$units"/titlebars-app-menus.{service,path} "$command_link"
+  systemctl --user disable --now titlebars-app-menus.path titlebars-app-menus.service titlebars-shortcuts.service || true
+  rm -f "$units"/titlebars-app-menus.{service,path} "$units/titlebars-shortcuts.service" "$command_link"
   systemctl --user daemon-reload
   if hook_present; then
     grep -v 'omarchy-titlebars-app-menus/redirect\.lua' "$config" | replace_file "$config"

@@ -39,8 +39,10 @@ const std::vector<SItem> &items(const PHLWINDOW &window, const std::string &tag)
 // Only suppress a toolkit's local row while every title is accessible.
 void presented(const PHLWINDOW &window, bool complete);
 bool declared(const PHLWINDOW &window);
+bool shortcutMenu(const PHLWINDOW &window, const std::string &tag);
 
-void click(const PHLWINDOW &window, const std::string &tag, int32_t id, int32_t x, int32_t y);
+void click(const PHLWINDOW &window, const std::string &tag, int32_t id, int32_t x, int32_t y,
+           const std::vector<int32_t> &edges, int32_t height);
 
 // "_File" -> "File", "__" -> "_" (dbusmenu marks mnemonics with underscores).
 std::string plainLabel(const std::string &label);

@@ -32,10 +32,13 @@ source = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser()
 parser.add_argument('library', type=Path)
 parser.add_argument('--automatic', action='store_true', help='load toolkit modules into unlinked examples')
+parser.add_argument('--desktop', action='store_true', help='also exercise qml6, electron45 and Folio with --automatic')
 parser.add_argument('--clients', type=Path, help='exercise GTK and Qt examples from this build directory')
 parser.add_argument('--artifacts', type=Path, default=Path('/tmp/omarchy-hyprland-titlebars-menus'))
 args = parser.parse_args()
 args.library = args.library.resolve()
+if args.desktop and not args.automatic:
+  parser.error('--desktop requires --automatic')
 if args.automatic and not args.clients:
   parser.error('--automatic requires --clients')
 
@@ -80,6 +83,8 @@ end
   env = dict(os.environ, XDG_RUNTIME_DIR=str(scratch), AQ_BACKEND='wayland', WAYLAND_DISPLAY=parent_display, HYPRLAND_NO_SD_NOTIFY='1', HYPRLAND_NO_SD_VARS='1',
              XDG_DATA_HOME=str(data))
   env.pop('HYPRLAND_INSTANCE_SIGNATURE', None)
+  if args.desktop:
+    env['HOME'] = str(scratch)
   log = (args.artifacts / 'compositor.log').open('w')
   compositor = subprocess.Popen(['Hyprland', '--config', str(config)], env=env, stdout=log, stderr=log)
   menu_log = scratch / 'menu.jsonl'
@@ -201,6 +206,120 @@ end
       assert app.wait(timeout=5) == 0
       wait_for(lambda: not json.loads(ctl('clients', '-j')), 'window close')
       print(f'PASS: {toolkit} titlebar, Alt+F, local fallback, re-registration and Ctrl+W', flush=True)
+
+    if args.desktop:
+      ctl('eval', 'hl.config({ plugin = { hyprbars = { bar_title_enabled = false } } })')
+      app_env.update(HOME=str(scratch), XDG_CONFIG_HOME=str(scratch / 'config'), XDG_STATE_HOME=str(scratch / 'state'),
+                     XDG_CACHE_HOME=str(scratch / 'cache'), GSETTINGS_BACKEND='memory', PULSE_SERVER='unix:/nonexistent')
+      app_env.pop('ELECTRON_RUN_AS_NODE', None)
+      app_env.pop('NODE_OPTIONS', None)
+
+      def windows():
+        return json.loads(ctl('clients', '-j'))
+
+      def launch(command):
+        process = subprocess.Popen(command, env=app_env, cwd=scratch)
+        children.append(process)
+        wait_for(windows, command[0], timeout=12)
+        time.sleep(.8)
+        return process, windows()[0]['at']
+
+      quick, (x, y) = launch(['qml6', str(source / 'quick-notes.qml')])
+      click(x + 24, y - 15)
+      capture('quick-popup')
+      click(x + 40, y + 14)
+      wait_for(lambda: windows()[0]['title'] == 'New note', 'Qt Quick popup action')
+      normal = config.read_text()
+      config.write_text(normal.replace('bar_padding = 10', 'bar_padding = 349'))
+      ctl('reload')
+      wait_for(lambda: windows()[0]['title'] == 'Local menu', 'Qt Quick local row')
+      click(x + 15, y + 14)
+      capture('quick-local')
+      click(x + 30, y + 74)
+      assert quick.wait(timeout=5) == 0
+      wait_for(lambda: not windows(), 'Qt Quick close')
+      print('PASS: Qt Quick original action and narrow window fallback', flush=True)
+
+      config.write_text(normal.replace('bar_height = 30', 'bar_title_enabled = false, bar_height = 30'))
+      ctl('reload')
+      electron, (x, y) = launch(['electron45', '--ozone-platform=wayland', '--disable-gpu', str(source / 'electron-notes.cjs')])
+      # A service starting after the window maps must refresh existing titlebars.
+      helper = subprocess.Popen([sys.executable, str(source.parent / 'app-menus/shortcuts.py')], env=app_env)
+      children.append(helper)
+      time.sleep(.8)
+      click(x + 24, y - 15)
+      subprocess.run(['wtype', '-k', 'Escape', '-s', '200'], env=env, check=True)
+      click(x + 24, y - 15)
+      subprocess.run(['wtype', '-k', 'Right', '-s', '200'], env=env, check=True)
+      capture('electron-popup')
+      click(x + 90, y + 20)
+      wait_for(lambda: windows()[0]['title'] == 'Reloaded', 'Electron View > Reload')
+      electron.terminate()
+      electron.wait(timeout=5)
+      wait_for(lambda: not windows(), 'Electron close')
+      print('PASS: Electron accelerator from View after service startup', flush=True)
+
+      _, (x, y) = launch(['folio', str(scratch)])
+      # Try both polarities in the same session. Match Omarchy's tag,
+      # raised-surface default, icon layout and transparent shape buttons.
+      import gi
+      gi.require_version('GdkPixbuf', '2.0')
+      from gi.repository import GdkPixbuf
+      theme_dir = scratch / '.local/state/omarchy/current/theme'
+      theme_dir.mkdir(exist_ok=True, parents=True)
+
+      def check_theme(name, background, text, raised, accent):
+        (theme_dir / 'colors.toml').write_text(
+          f'background = "#{background}"\nforeground = "#{text}"\nlighter_background = "#{raised}"\naccent = "#{accent}"\n')
+        (theme_dir / 'shell.toml').write_text(
+          f'[bar]\nbackground = "#{background}"\ntext = "#{text}"\n[hyprland]\nactive-border = "#{accent}"\n'
+          '[popups]\nborder = "hyprland.active-border"\n[font]\nbase-size = 12\n')
+        config.write_text(normal.split('  hl.plugin.hyprbars.add_button')[0] + '''
+  hl.window_rule({ name = "tag", match = { class = ".*" }, tag = "+omarchy-titlebar" })
+  hl.config({ plugin = { hyprbars = {
+    workspace_tag = "omarchy-titlebar", bar_text_font = "monospace", bar_title_enabled = false,
+    bar_app_icon = true, bar_precedence_over_border = true,
+    bar_color = "rgb(RAISED)", col = { text = "rgb(TEXT)" }, button_rounding = 0, bar_button_padding = 8
+  } }, general = { gaps_out = 0, col = { active_border = "rgb(ACCENT)" } } })
+  for _, shape in ipairs({"close", "tile", "maximize", "minimize"}) do
+    hl.plugin.hyprbars.add_button({ bg_color = "rgba(00000000)", fg_color = "rgb(TEXT)", icon = "", shape = shape, size = 20, action = "true" })
+  end
+end
+'''.replace('RAISED', raised).replace('TEXT', text).replace('ACCENT', accent))
+        ctl('reload')
+        time.sleep(.5)
+        assert not ctl('configerrors').strip(), ctl('configerrors')
+        capture(name)
+        pix = GdkPixbuf.Pixbuf.new_from_file(str(args.artifacts / f'{name}.png'))
+        pos = (y - 15) * pix.get_rowstride() + (x + 350) * pix.get_n_channels()
+        actual = pix.get_pixels()[pos:pos + 3].hex()
+        assert actual == background, (name, actual, background, ctl('configerrors'))
+        print(f'PASS: {name} titlebar uses shell background #{actual}', flush=True)
+
+      check_theme('latte', 'eff1f5', '4c4f69', 'dce0e8', '1e66f5')
+      check_theme('vantablack', '000000', 'ffffff', '1a1a1a', '8d8d8d')
+      click(x + 39, y - 15)
+      # Switch to Edit and back with the pointer, then verify the panel
+      # has a single border and a clear gap even with outer gaps disabled.
+      for offset, name in [(92, 'folio-edit'), (39, 'folio-popup')]:
+        subprocess.run([str(scratch / 'pointer'), '1280', '800'], input=f'move {x + offset} {y - 15}\nwait 250\n',
+                       text=True, env=env, check=True, timeout=5)
+        capture(name)
+      pix = GdkPixbuf.Pixbuf.new_from_file(str(args.artifacts / 'folio-popup.png'))
+      pixels = pix.get_pixels()
+      def sample(dy):
+        offset = (y + dy) * pix.get_rowstride() + (x + 90) * pix.get_n_channels()
+        return pixels[offset:offset + 3].hex()
+      assert [sample(n) for n in [5, 6, 7]] == ['000000', '8d8d8d', '000000'], 'popup edge and gap'
+      click(x + 60, y + 52)
+      wait_for(lambda: len(windows()) == 2, 'Folio File > New Window')
+      capture('folio-new')
+      print('PASS: Folio opened a second window', flush=True)
+      helper.terminate()
+      helper.wait(timeout=5)
+      time.sleep(.3)
+      assert compositor.poll() is None
+      capture('helper-stopped')
 
   def sweep():
     """Clicks along the bar's left half; the Events they made, in order."""

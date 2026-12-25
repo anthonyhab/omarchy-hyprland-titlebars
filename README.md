@@ -1,6 +1,6 @@
 # omarchy-hyprland-titlebars
 
-A native Hyprland plugin that gives Omarchy's floating workspace mode its window titlebars. It draws theme-neutral titlebars on floating windows; dragging one moves the window, and a maximized window dragged by its titlebar comes back to its floating size under the pointer.
+A native Hyprland plugin that gives Omarchy's floating workspace mode its window titlebars. It draws titlebars on floating windows using the current Omarchy theme. Dragging one moves the window, and a maximized window dragged by its titlebar comes back to its floating size under the pointer.
 
 Omarchy core has no build step, so the plugin ships as its own package, `omarchy-hyprland-titlebars`, which [omarchy-pkgs](https://github.com/omacom/omarchy-pkgs) builds from this repository's GitHub releases. Omarchy loads it from its Lua config only while a workspace floats, from a fixed path:
 
@@ -12,7 +12,7 @@ That path is a contract with Omarchy core. The plugin still registers itself wit
 
 ## Origin and license
 
-This is a fork of Hypr Development's [BSD-licensed hyprbars](https://github.com/hyprwm/hyprland-plugins/tree/main/hyprbars). The source was adapted from the Omarchy Windows 98 theme's `vendor/hyprbars` fork ([theme project](https://github.com/omacom/omarchy-98-theme)), which supplies Hyprland 0.56 Lua API support and safe coexistence with the earlier Windows XP fork. Colors, font, rounding, and actions are supplied by Omarchy's configuration; no theme styling is embedded in the renderer.
+This is a fork of Hypr Development's [BSD-licensed hyprbars](https://github.com/hyprwm/hyprland-plugins/tree/main/hyprbars). The source was adapted from the Omarchy Windows 98 theme's `vendor/hyprbars` fork ([theme project](https://github.com/omacom/omarchy-98-theme)), which supplies Hyprland 0.56 Lua API support and safe coexistence with the earlier Windows XP fork. Omarchy supplies the layout, font, rounding and actions. For the standard `omarchy-titlebar` workspace tag, the plugin follows the active theme's `shell.toml` bar colors, font size and control highlights on config reload. It falls back to `colors.toml` and keeps custom Hyprland color overrides. Inactive windows use quieter labels and controls.
 
 The original hyprbars license is in `LICENSE` (BSD-3-Clause). Omarchy's changes are under the MIT license in `LICENSE.MIT`. The package installs both under `/usr/share/licenses/omarchy-hyprland-titlebars/`.
 
@@ -62,10 +62,13 @@ After [installing this branch](app-menus/README.md), run `titlebars-app-menus au
 | Toolkit | What the desktop module recognizes |
 | --- | --- |
 | [Qt 6 Widgets](https://doc.qt.io/qt-6/qguiapplication.html#supported-command-line-options) | A `QMainWindow` with its standard `QMenuBar`. Native global bars and bars containing corner widgets are skipped. |
+| Qt 6 Quick Controls | An `ApplicationWindow` with a standard `menuBar: MenuBar`. Menus open inside the app and keep their QML actions. |
 | [GTK 3.24](https://docs.gtk.org/gtk3/running.html#gtk3_modules) | A `GtkMenuBar` with labeled submenu items. It reuses the actual `GtkMenu` popups. |
 | [GTK 4.12+](https://docs.gtk.org/gtk4/running.html#gtk_path) | An enabled application menubar or a `GtkPopoverMenuBar` at the top of the window’s main vertical box. GTK 4 discovery depends on its versioned GIO module scan and may vary across builds. |
 
 The modules load inside applications through their toolkit plugin paths. GTK 4 uses the scan of the `immodules` directory without registering an input method. Qt requires the same Qt build as the module. Apps that isolate their environment, bundle a different toolkit, use X11, draw custom menus or provide only a hamburger button may keep their own UI.
+
+For apps without an exported bar, the optional shortcut service adds File, Edit, View and Go to Folio, and Edit and View to detected Electron windows. T3 Code also gets File → Settings. The popup sends a predefined keyboard shortcut only while the same window still has focus. Apps can remap or ignore these shortcuts. The service leaves existing in-app controls alone and gives app-provided titlebar menus priority.
 
 Use `OMARCHY_MENUS_DISABLE=1` in an app's launch environment to skip automatic discovery for that process. Run `titlebars-app-menus automatic off` to disable it for the next login. Direct integrations continue to work.
 
@@ -88,6 +91,8 @@ Changes to the model are live. Call again if replacing the model, or pass `NULL`
 #include "omarchy-menu-qt6.h"
 Omarchy::attachMenuBar(window.menuBar());
 ```
+
+**Qt Quick** · With the same library, call `Omarchy::attachQuickMenuBar(window)` on a Qt Quick Controls application window. [QML example](tools/quick-notes.qml)
 
 The adapter uses Qt's private Unix platform service for the Wayland window handle. Build with matching Qt GuiPrivate headers and rebuild with Qt updates. Tested with Qt 6.12.1. [Qt example](clients/qt-notes.cpp)
 
@@ -172,7 +177,7 @@ The plugin source sits at the top level and builds with CMake. `app-menus/` keep
 
 ## Building
 
-With the Hyprland headers from the `hyprland` package installed:
+With `tomlplusplus`, `sdbus-c++` and the headers from the `hyprland` package installed:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -197,6 +202,7 @@ cmake -S clients -B build/clients -DOMARCHY_MENU_EXAMPLES=ON -DOMARCHY_AUTO_MENU
 cmake --build build/clients
 python3 tools/menus.py build/titlebars.so --clients build/clients
 python3 tools/menus.py build/titlebars.so --clients build/clients --automatic
+# With qml6, electron45 and folio installed, add --desktop to test those apps and theme changes.
 ```
 
 Both open the nested compositor as a window on the session that runs them. Run them in a guest to keep them off a desktop in use.
