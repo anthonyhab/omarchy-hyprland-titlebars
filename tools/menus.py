@@ -4,6 +4,7 @@
 
 With --clients, check direct declarations and the GTK and Qt examples instead.
 Add --automatic to run examples built without the adapters and discover their menus at startup.
+Use --firefox PATH to exercise a Firefox binary with a disposable offline profile.
 Use --gangway PATH to test the Gangway shell plugin checkout with a simulated viewer.
 
 A fake app (fakemenu.py) serves a dbusmenu and registers it for a tagged
@@ -36,20 +37,24 @@ parser.add_argument('library', type=Path)
 parser.add_argument('--automatic', action='store_true', help='load toolkit modules into unlinked examples')
 parser.add_argument('--desktop', action='store_true', help='also exercise qml6, electron45 and Folio with --automatic')
 parser.add_argument('--clients', type=Path, help='exercise GTK and Qt examples from this build directory')
+parser.add_argument('--firefox', type=Path, help='test Firefox menus with this executable')
+parser.add_argument('--omafire', action='store_true', help='use the installed Omafire theme in the disposable Firefox profile')
 parser.add_argument('--gangway', type=Path, help='exercise the Gangway TitleMenus.qml in this directory')
 parser.add_argument('--artifacts', type=Path, default=Path('/tmp/omarchy-hyprland-titlebars-menus'))
 args = parser.parse_args()
 args.library = args.library.resolve()
+if args.omafire and not args.firefox:
+  parser.error('--omafire requires --firefox')
 if args.desktop and not args.automatic:
   parser.error('--desktop requires --automatic')
 if args.automatic and not args.clients:
   parser.error('--automatic requires --clients')
-if args.gangway and args.clients:
-  parser.error('run --gangway separately from --clients')
+if sum(bool(mode) for mode in [args.gangway, args.clients, args.firefox]) > 1:
+  parser.error('run --firefox, --gangway and --clients separately')
 
 if os.environ.get('OHT_PRIVATE_BUS') != '1':
   env = dict(os.environ, OHT_PRIVATE_BUS='1')
-  sys.exit(subprocess.run(['dbus-run-session', '--', sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], env=env).returncode)
+  sys.exit(subprocess.run(['dbus-run-session', '--', sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], env=env, check=False).returncode)
 
 args.artifacts.mkdir(parents=True, exist_ok=True)
 TAG = 'oht-menus-window'
@@ -216,18 +221,76 @@ ShellRoot {
       assert len(events()) == len(replies()) == before + 1 and replies()[-1] == (1, closed), entries()
     print('PASS: Gangway keyboard wrap, submenu, Escape, title toggle and outside click', flush=True)
 
-  def toolkit_checks():
-    def click(x, y):
-      subprocess.run([str(scratch / 'pointer'), '1280', '800'],
-                     input=f'move {x} {y}\nwait 80\ndown\nwait 50\nup\nwait 350\n',
-                     text=True, env=env, check=True, timeout=5)
+  def click(x, y):
+    subprocess.run([str(scratch / 'pointer'), '1280', '800'],
+                   input=f'move {x} {y}\nwait 80\ndown\nwait 50\nup\nwait 350\n',
+                   text=True, env=env, check=True, timeout=5)
 
-    # Use the compositor keymap for GTK 3. A temporary wtype keymap
-    # does not activate GTK 3 accelerators even in an unmodified app.
-    def shortcut(mods, key):
-      for state in ['down', 'up']:
-        ctl('eval', f'hl.dispatch(hl.dsp.send_key_state({{ mods = "{mods}", key = "{key}", state = "{state}" }}))')
-      time.sleep(.25)
+  # Use the compositor keymap for GTK 3. A temporary wtype keymap
+  # does not activate GTK 3 accelerators even in an unmodified app.
+  def shortcut(mods, key):
+    for state in ['down', 'up']:
+      ctl('eval', f'hl.dispatch(hl.dsp.send_key_state({{ mods = "{mods}", key = "{key}", state = "{state}" }}))')
+    time.sleep(.25)
+
+  def firefox_checks():
+    def windows():
+      return json.loads(ctl('clients', '-j'))
+
+    profile = scratch / 'profile'
+    profile.mkdir()
+    prefs = {'network.dns.forceResolve': '127.0.0.1', 'browser.shell.checkDefaultBrowser': False,
+             'browser.aboutwelcome.enabled': False, 'browser.startup.homepage_override.mstone': 'ignore',
+             'browser.newtabpage.enabled': False, 'browser.tabs.inTitlebar': 0,
+             'datareporting.policy.dataSubmissionPolicyBypassNotification': True}
+    if args.omafire:
+      shutil.copytree('/usr/share/omafire/firefox/chrome', profile / 'chrome')
+      prefs.update({'omafire.managed': True, 'toolkit.legacyUserProfileCustomizations.stylesheets': True,
+                    'sidebar.verticalTabs': True})
+    (profile / 'user.js').write_text(''.join(f'user_pref("{k}", {json.dumps(v)});\n' for k, v in prefs.items()))
+    browser_env = dict(env, HOME=str(scratch), XDG_CONFIG_HOME=str(scratch / 'config'), XDG_STATE_HOME=str(scratch / 'state'),
+                       XDG_CACHE_HOME=str(scratch / 'cache'), GSETTINGS_BACKEND='memory', MOZ_ENABLE_WAYLAND='1',
+                       MOZ_CRASHREPORTER_DISABLE='1', GDK_BACKEND='wayland', GTK_A11Y='none', PULSE_SERVER='unix:/nonexistent')
+    ctl('eval', 'hl.config({ plugin = { hyprbars = { bar_title_enabled = false, bar_app_icon = true, button_rounding = 0 } } })')
+    command = [str(args.firefox.resolve()), '--no-remote', '--offline', '--profile', str(profile), 'about:mozilla']
+    with (args.artifacts / 'firefox.log').open('w') as out:
+      app = subprocess.Popen(command, env=browser_env, cwd=scratch, stdout=out, stderr=out)
+    children.append(app)
+    wait_for(lambda: any('Mozilla' in w['title'] for w in windows()), 'Firefox test page', timeout=20)
+    children.append(subprocess.Popen([sys.executable, str(source.parent / 'app-menus/shortcuts.py')], env=browser_env))
+    time.sleep(1)
+    win = windows()[0]
+    x, y = win['at']
+    print('Testing', win['class'], flush=True)
+    capture('firefox')
+    click(x + 38, y - 15)
+    capture('firefox-file')
+    # Cross the bar without another click. Only Tools has Extensions and Themes.
+    for offset in [112, 223, 295]:
+      subprocess.run([str(scratch / 'pointer'), '1280', '800'], input=f'move {x + offset} {y - 15}\nwait 120\n',
+                     text=True, env=env, check=True, timeout=5)
+    capture('firefox-tools')
+    click(x + 325, y + 52)
+    wait_for(lambda: any('Add-ons Manager' in w['title'] for w in windows()), 'Tools > Extensions and Themes')
+    print('PASS: Firefox hover switching and Tools action', flush=True)
+    click(x + 223, y - 15)
+    capture('firefox-bookmarks')
+    # Choose Manage Bookmarks in Firefox's own popup. The stationary
+    # pointer can be over a different row when the popup opens.
+    click(x + 246, y + 172)
+    capture('firefox-native')
+    click(x + 282, y + 43)
+    wait_for(lambda: len(windows()) == 2, 'Firefox native bookmarks Library')
+    capture('firefox-library')
+    print('PASS: Firefox native Bookmarks handoff', flush=True)
+    shortcut('CTRL', 'w')
+    wait_for(lambda: len(windows()) == 1, 'Library close')
+    click(x + 38, y - 15)
+    click(x + 64, y + 52)
+    wait_for(lambda: len(windows()) == 2, 'Firefox File > New Window')
+    print('PASS: Firefox opened a second browser window', flush=True)
+
+  def toolkit_checks():
     programs = ['gtk', 'qt']
     app_env = dict(env, QT_QPA_PLATFORM='wayland', GDK_BACKEND='wayland', GSK_RENDERER='cairo', GTK_A11Y='none', QT_STYLE_OVERRIDE='Fusion')
     if args.automatic:
@@ -455,6 +518,9 @@ end
     time.sleep(.3)
     ctl('reload')
     time.sleep(.2)
+    if args.firefox:
+      firefox_checks()
+      sys.exit(0)
     if args.clients:
       subprocess.run([sys.executable, str(source / 'declarations.py'), str(scratch / 'pointer')], check=True, timeout=20,
                      env=dict(env, GDK_BACKEND='wayland', GSK_RENDERER='cairo', GTK_A11Y='none'))
@@ -508,7 +574,7 @@ end
       registered = sum(1 for e in entries() if e['call'] == 'registered')
       ctl('plugin', 'load', str(args.library))
       ctl('reload')
-      wait_for(lambda: sum(1 for e in entries() if e['call'] == 'registered') > registered, f'registration after reload {cycle}')
+      wait_for(lambda before=registered: sum(1 for e in entries() if e['call'] == 'registered') > before, f'registration after reload {cycle}')
     before = layouts()
     wait_for(lambda: layouts() >= before, 'the menu read after reloads')
     time.sleep(.3)

@@ -34,6 +34,7 @@ INTERFACE = Gio.DBusNodeInfo.new_for_xml(f"""
 """).interfaces[0]
 
 EDIT = [("Cut", "Ctrl+X"), ("Copy", "Ctrl+C"), ("Paste", "Ctrl+V"), None, ("Select All", "Ctrl+A")]
+EDIT_WITH_UNDO = [("Undo", "Ctrl+Z"), ("Redo", "Ctrl+Shift+Z"), None, *EDIT]
 FOLIO = {
     "File": [("New Folder", "Ctrl+Shift+N"), ("New Window", "Ctrl+N"), None,
              ("Open", "Return"), ("Rename", "F2"), ("Preview", "Space")],
@@ -44,15 +45,50 @@ FOLIO = {
            ("Enter Location…", "Ctrl+L"), ("Search", "slash")],
 }
 ELECTRON = {
-    "Edit": [("Undo", "Ctrl+Z"), ("Redo", "Ctrl+Shift+Z"), None, *EDIT],
+    "Edit": EDIT_WITH_UNDO,
     "View": [("Reload", "Ctrl+R"), ("Force Reload", "Ctrl+Shift+R"), None,
              ("Actual Size", "Ctrl+0"), ("Zoom In", "Ctrl+equal"), ("Zoom Out", "Ctrl+minus")],
 }
 T3 = {
     "File": [("Settings…", "Ctrl+comma")],
-    "Edit": [*ELECTRON["Edit"][:-2], ("Paste as Text", "Ctrl+Shift+V"), None, ("Select All", "Ctrl+A")],
+    "Edit": [*EDIT_WITH_UNDO[:-2], ("Paste as Text", "Ctrl+Shift+V"), None, ("Select All", "Ctrl+A")],
     "View": [*ELECTRON["View"], None, ("Toggle Developer Tools", "Ctrl+Shift+I")],
 }
+
+
+def firefox_menu(label, key):
+    # Omafire can focus the heading without opening it. Down opens it
+    # and Home returns to the first item if Firefox opened it already.
+    return label, f"Alt+{key}", "Down", "Home"
+
+
+# Firefox draws its menubar in XUL. Leave dynamic contents (including
+# history and bookmarks) in the browser and reach them via its Alt menus.
+FIREFOX = {
+    "File": [("New Tab", "Ctrl+T"), ("New Window", "Ctrl+N"), ("New Private Window", "Ctrl+Shift+P"),
+             None, ("Open File…", "Ctrl+O"), ("Save Page As…", "Ctrl+S"), ("Print…", "Ctrl+P"),
+             None, ("Close Tab", "Ctrl+W"), ("Close Window", "Ctrl+Shift+W"),
+             None, firefox_menu("More File Actions…", "F")],
+    "Edit": [*EDIT_WITH_UNDO, None, ("Find in Page…", "Ctrl+F"), ("Find Next", "Ctrl+G"),
+             ("Find Previous", "Ctrl+Shift+G"), None, firefox_menu("More Edit Actions…", "E")],
+    "View": [("Reload", "Ctrl+R"), ("Reload Without Cache", "Ctrl+Shift+R"),
+             None, ("Zoom In", "Ctrl+equal"), ("Zoom Out", "Ctrl+minus"), ("Actual Size", "Ctrl+0"),
+             None, ("Reader View", "Ctrl+Alt+R"), ("Full Screen", "F11"), firefox_menu("More View Options…", "V")],
+    "History": [("Back", "Alt+Left"), ("Forward", "Alt+Right"), None,
+                ("Reopen Closed Tab", "Ctrl+Shift+T"), ("Reopen Closed Window", "Ctrl+Shift+N"), None,
+                ("History Sidebar", "Ctrl+H"), ("Show All History", "Ctrl+Shift+H"),
+                firefox_menu("Recent History…", "S")],
+    "Bookmarks": [("Bookmark Current Tab…", "Ctrl+D"), ("Bookmark All Tabs…", "Ctrl+Shift+D"),
+                  None, ("Bookmarks Sidebar", "Ctrl+B"), ("Bookmarks Toolbar", "Ctrl+Shift+B"),
+                  ("Manage Bookmarks", "Ctrl+Shift+O"), firefox_menu("Browse Bookmarks…", "B")],
+    "Tools": [("Downloads", "Ctrl+Shift+Y"), ("Extensions and Themes", "Ctrl+Shift+F"),
+              None, ("Take a Screenshot", "Ctrl+Shift+S"), ("Page Info", "Ctrl+I"), ("Page Source", "Ctrl+U"),
+              None, ("Web Developer Tools", "Ctrl+Shift+I"), ("Task Manager", "Shift+Escape"),
+              firefox_menu("More Tools…", "T")],
+    "Help": [firefox_menu("Firefox Help Menu…", "H")],
+}
+FIREFOX_IDS = {"firefox", "firefox-default", "firefox-nightly", "firefox-esr", "firefox-aurora",
+               "firefox-developer-edition", "org.mozilla.firefox"}
 KEYS = {"equal": "=", "minus": "−", "comma": ",", "slash": "/", "Left": "←", "Right": "→",
         "BackSpace": "⌫", "Return": "↵"}
 
@@ -63,6 +99,8 @@ def profile(pid, app_id):
         exe = proc.joinpath("exe").readlink()
         if app_id == "folio" and exe.name == "folio":
             menu = FOLIO
+        elif app_id.lower() in FIREFOX_IDS and exe.name in {"firefox", "firefox-bin", "firefox-esr"}:
+            menu = FIREFOX
         elif (exe.name == "electron" or (exe.parent / "LICENSE.electron.txt").is_file()
               or (exe.parent / "resources/app.asar").is_file()):
             menu = T3 if app_id == "com.t3tools.T3Code" else ELECTRON
@@ -79,19 +117,25 @@ def ctl(*args):
     return subprocess.check_output(["hyprctl", *args], text=True, timeout=2)
 
 
-def shortcut(address, pid, chord):
+def shortcut(address, pid, chords):
     # Target the original window explicitly. Recheck focus in the same
     # compositor dispatch so a focus change cannot redirect a shortcut.
-    mods, key = chord.rsplit("+", 1) if "+" in chord else ("", chord)
     if not re.fullmatch(r"0x[0-9a-f]+", address):
         return
+    keys = []
+    for chord in chords:
+        mods, _, key = chord.rpartition("+")
+        keys.append(f'send("{mods.replace("+", " ").upper()}", "{key}")')
     ctl("eval", f"""
       local w = hl.get_active_window()
       if w and w.address == "{address}" and w.pid == {pid} then
-        for _, state in ipairs({{"down", "up"}}) do
-          hl.dispatch(hl.dsp.send_key_state({{mods="{mods.replace('+', ' ').upper()}", key="{key}",
-                                            state=state, window="address:{address}"}}))
+        local function send(mods, key)
+          for _, state in ipairs({{"down", "up"}}) do
+            hl.dispatch(hl.dsp.send_key_state({{mods=mods, key=key,
+                                              state=state, window="address:{address}"}}))
+          end
         end
+        {" ".join(keys)}
       end
     """)
 
@@ -233,14 +277,14 @@ class Popup:
             if not row:
                 menu.append(Gtk.Box(css_classes=["group-gap"]))
                 continue
-            label, chord = row
+            label, *chords = row
             box = Gtk.Box(spacing=30)
             box.append(Gtk.Label(label=label, xalign=0, hexpand=True))
-            hint = "+".join(KEYS.get(k, k) for k in chord.split("+"))
+            hint = "+".join(KEYS.get(k, k) for k in chords[0].split("+"))
             box.append(Gtk.Label(label=hint, css_classes=["hint"]))
             button = Gtk.Button(child=box, css_classes=["flat"])
             button.set_cursor_from_name("pointer")
-            button.connect("clicked", self.choose, chord)
+            button.connect("clicked", self.choose, chords)
             self.buttons.append(button)
             menu.append(button)
         self.overlay.put(menu, 0, 0)
@@ -286,11 +330,11 @@ class Popup:
             self.menu = self.overlay = self.mark = None
             self.buttons.clear()
 
-    def choose(self, button, chord):
+    def choose(self, button, chords):
         self.dismiss()
         # Let Wayland restore keyboard focus after the layer goes away.
         Gdk.Display.get_default().sync()
-        shortcut(self.address, self.pid, chord)
+        shortcut(self.address, self.pid, chords)
 
 
 class Service:
