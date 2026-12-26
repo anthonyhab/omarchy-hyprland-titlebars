@@ -68,7 +68,11 @@ After [installing this branch](app-menus/README.md), run `titlebars-app-menus au
 
 The modules load inside applications through their toolkit plugin paths. GTK 4 uses the scan of the `immodules` directory without registering an input method. Qt requires the same Qt build as the module. Apps that isolate their environment, bundle a different toolkit, use X11, draw custom menus or provide only a hamburger button may keep their own UI.
 
-For apps without an exported bar, the optional shortcut service adds File, Edit, View and Go to Folio, and Edit and View to detected Electron windows. T3 Code also gets File → Settings. The popup sends a predefined keyboard shortcut only while the same window still has focus. Apps can remap or ignore these shortcuts. The service leaves existing in-app controls alone and gives app-provided titlebar menus priority.
+For apps without an exported bar, the optional shortcut service adds File, Edit, View and Go to Folio, and Edit and View to detected Electron windows. T3 Code also gets File → Settings.
+
+Firefox and Omafire get File, Edit, View, History, Bookmarks, Tools and Help. Common commands use Firefox’s Linux shortcuts. The last item in each menu opens the corresponding Firefox Alt menu, so the browser handles live lists such as recent history and bookmarks. The shortcuts and menu access keys follow English Firefox 162 defaults.
+
+The popup sends a predefined keyboard shortcut only while the same window still has focus. Apps can remap or ignore these shortcuts. The service leaves existing in-app controls alone and gives app-provided titlebar menus priority.
 
 Use `OMARCHY_MENUS_DISABLE=1` in an app's launch environment to skip automatic discovery for that process. Run `titlebars-app-menus automatic off` to disable it for the next login. Direct integrations continue to work.
 

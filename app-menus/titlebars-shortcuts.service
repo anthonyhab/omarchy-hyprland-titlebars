@@ -1,5 +1,5 @@
 [Unit]
-Description=Omarchy shortcut menus for Folio and Electron
+Description=Omarchy shortcut menus for Firefox, Folio and Electron
 PartOf=graphical-session.target
 After=graphical-session.target
 ConditionPathIsSymbolicLink=%h/.config/uwsm/env.d/60-titlebar-menus
